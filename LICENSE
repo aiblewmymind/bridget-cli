@@ -1,0 +1,40 @@
+Bridget CLI Source-Available License
+
+Copyright (c) 2026 AI Blew My Mind. All rights reserved.
+
+This license covers the source code in this repository and the official
+release builds of the bridget and bridget-verify programs published by
+AI Blew My Mind (together, "the software").
+
+1. You may read the source code, and have tools or AI assistants read it on
+   your behalf, to understand what the software does and to check that it is
+   safe to run.
+
+2. You may download, install and run the official release builds, unmodified,
+   for your own personal use or for your business, to use Amplifiers and
+   Bridget.
+
+3. You may build the software from this source code only to compare the
+   result with the official release builds, and to run that build in place
+   of the official one for the purposes in section 2.
+
+4. You may not, without written permission from AI Blew My Mind:
+   - copy any part of the source code into other software;
+   - modify the software, or distribute modified versions of it;
+   - distribute, sell, sublicense or host the software or any part of it;
+   - use the source code, in whole or in part, to build or train another
+     product or service.
+
+5. Forking or viewing this repository on GitHub is permitted only as far as
+   GitHub's Terms of Service require; it grants no further rights.
+
+6. These permissions end automatically if you break any of these terms.
+
+7. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL AI
+   BLEW MY MIND BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+   IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+All rights not expressly granted here are reserved.

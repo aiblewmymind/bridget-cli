@@ -1,0 +1,54 @@
+# Mandatory daily check: the pinned bridget-verify still verifies each prefix's
+# latest release. A Sigstore key or log rotation that the frozen trust root predates makes it
+# fail closed; this job notices within a day and opens an issue.
+name: verify-canary
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  canary:
+    if: github.repository == 'aiblewmymind/bridget-cli'
+    runs-on: ubuntu-latest
+    env:
+      RELEASES: ${{ vars.BRIDGET_RELEASES_BASE }} # e.g. https://<public bucket host>/ (dev/ and prod/ below it)
+      DEV_MCP: ${{ vars.DEV_MCP }}
+      PROD_MCP: https://mcp.getamplifiers.com
+    steps:
+      - name: Check served pins and verify each latest release
+        run: |
+          set -euo pipefail
+          curl -fsSL "$DEV_MCP/bridget/verify-pins.json" -o dev-pins.json
+          curl -fsSL "$PROD_MCP/bridget/verify-pins.json" -o prod-pins.json
+          # One committed pins file in mcp serves both environments; a difference means one
+          # environment runs undeployed or stale pins.
+          if ! cmp -s <(jq -S . dev-pins.json) <(jq -S . prod-pins.json); then
+            echo "::error::dev and prod mcp serve different verify-pins.json"; exit 1
+          fi
+          n=$(jq -r .version dev-pins.json)
+          pin=$(jq -r '.sha256.linux_amd64' dev-pins.json)
+          for prefix in dev prod; do
+            curl -fsSL "$RELEASES$prefix/verify/$n/bridget-verify-linux-amd64" -o "verify-$prefix" \
+              || { echo "::error::pins name $prefix/verify/$n/ which does not exist"; exit 1; }
+            got=$(sha256sum "verify-$prefix" | cut -d' ' -f1)
+            [[ "$got" == "$pin" ]] || { echo "::error::$prefix verifier sha256 $got != pin"; exit 1; }
+            chmod +x "verify-$prefix"
+            if ! curl -fsSL "$RELEASES$prefix/latest.json" -o latest.json; then echo "no $prefix release yet"; continue; fi
+            v=$(jq -r .version latest.json)
+            mkdir -p "$prefix"
+            curl -fsSL "$RELEASES$prefix/$v/release.json" -o "$prefix/release.json"
+            curl -fsSL "$RELEASES$prefix/$v/release.json.sigstore.json" -o "$prefix/release.json.sigstore.json"
+            curl -fsSL "$RELEASES$prefix/$v/bridget-linux-amd64" -o "$prefix/bridget-linux-amd64"
+            out=$("./verify-$prefix" --env "$prefix" "$prefix/release.json" "$prefix/release.json.sigstore.json" "$prefix/bridget-linux-amd64")
+            [[ "$out" == "$v" ]] || { echo "::error::$prefix verify printed '$out', want $v"; exit 1; }
+          done
+      - name: Open an issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "verify-canary failed $(date -u +%F)" \
+            --body "The pinned bridget-verify no longer verifies a published release, or the pins are inconsistent. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. Fix: bump cmd/bridget-verify/VERSION with a refreshed trust root (scripts/refresh-trust-root.sh), release, then update mcp's verify-pins.json (docs/release-runbook.md)."

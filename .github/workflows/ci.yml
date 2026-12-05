@@ -1,0 +1,55 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *" # nightly: long no-loss property run
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./... -race
+      - name: Hook command tolerates a missing binary (PowerShell form)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: go test ./internal/install -run TestHookEntryToleratesMissingBinary -v
+  mutation:
+    # With safety copies switched off (-tags notrash) the no-loss property test must fail;
+    # if it passes, the test no longer proves the trash matters.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Property test must fail without the trash (within 1000 runs)
+        run: |
+          go build -tags notrash ./... # a broken build must fail this job, not pass it
+          set +e
+          go test -tags notrash ./internal/sync -run TestProperty_NoLocalBytesEverLost -rapid.checks=1000 -timeout 30m > mutation.log 2>&1
+          code=$?
+          set -e
+          tail -20 mutation.log
+          if [ "$code" -eq 0 ]; then echo "::error::the property test passed with the trash disabled"; exit 1; fi
+          if ! grep -q "lost a version" mutation.log; then echo "::error::the run failed for another reason than a no-loss violation"; exit 1; fi
+  property-nightly:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./internal/sync -run TestProperty_NoLocalBytesEverLost -rapid.checks=5000 -timeout 60m

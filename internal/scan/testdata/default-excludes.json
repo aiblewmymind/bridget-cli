@@ -1,0 +1,11 @@
+[
+  ".DS_Store", "._*", ".Spotlight-V100/", ".Trashes/", ".fseventsd/", ".TemporaryItems/", ".DocumentRevisions-V100/",
+  "Thumbs.db", "ehthumbs.db", "desktop.ini", "$RECYCLE.BIN/", ".directory",
+  "~$*", ".~lock.*#", "*.swp", "*.swo",
+  ".dropbox", ".dropbox.attr", ".dropbox.cache/",
+  ".git/", ".svn/", ".hg/",
+  "node_modules/", ".next/", ".nuxt/", ".svelte-kit/", ".turbo/", ".vercel/", ".parcel-cache/", ".cache/",
+  "__pycache__/", "*.pyc", ".venv/", "venv/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".gradle/", ".terraform/",
+  "npm-debug.log*", "yarn-error.log*",
+  ".env", ".env.*", "!.env.example"
+]

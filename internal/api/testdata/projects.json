@@ -1,0 +1,160 @@
+{
+  "comment": "Shared fixture for POST /v1/projects. Authored in bridget-cli first; mcp copies it verbatim to server/src/context/sync/contract-fixtures/projects.json. Lengths are Unicode code points.",
+  "cases": [
+    {
+      "name": "emoji_80_code_points",
+      "item": {
+        "path": "clients/acme/demo-app",
+        "address": "github.com/acme/demo-app",
+        "last_change_at": "2026-11-28T10:00:00Z",
+        "last_change": "Ship the pricing page for the spring launch with new copy and images 🚀 ok donexx"
+      },
+      "server_accepts": true,
+      "client_sends": {
+        "path": "clients/acme/demo-app",
+        "address": "github.com/acme/demo-app",
+        "last_change_at": "2026-11-28T10:00:00Z",
+        "last_change": "Ship the pricing page for the spring launch with new copy and images 🚀 ok donexx"
+      }
+    },
+    {
+      "name": "emoji_81_code_points",
+      "item": {
+        "path": "clients/acme/demo-app",
+        "address": null,
+        "last_change_at": null,
+        "last_change": "Ship the pricing page for the spring launch with new copy and images 🚀 ok donexx!"
+      },
+      "server_accepts": false,
+      "client_sends": {
+        "path": "clients/acme/demo-app",
+        "address": null,
+        "last_change_at": null,
+        "last_change": "Ship the pricing page for the spring launch with new copy and images 🚀 ok donexx"
+      }
+    },
+    {
+      "name": "address_with_port",
+      "item": {
+        "path": "a",
+        "address": "gitlab.example.com:8443/team/app",
+        "last_change_at": null,
+        "last_change": null
+      },
+      "server_accepts": true,
+      "client_sends": {
+        "path": "a",
+        "address": "gitlab.example.com:8443/team/app",
+        "last_change_at": null,
+        "last_change": null
+      }
+    },
+    {
+      "name": "bad_address https://github.com/a/b",
+      "item": {
+        "path": "a",
+        "address": "https://github.com/a/b",
+        "last_change_at": null,
+        "last_change": null
+      },
+      "server_accepts": false,
+      "client_sends": {
+        "path": "a",
+        "address": null,
+        "last_change_at": null,
+        "last_change": null
+      }
+    },
+    {
+      "name": "bad_address user@github.com/a",
+      "item": {
+        "path": "a",
+        "address": "user@github.com/a",
+        "last_change_at": null,
+        "last_change": null
+      },
+      "server_accepts": false,
+      "client_sends": {
+        "path": "a",
+        "address": null,
+        "last_change_at": null,
+        "last_change": null
+      }
+    },
+    {
+      "name": "bad_address github.com/a?token=x",
+      "item": {
+        "path": "a",
+        "address": "github.com/a?token=x",
+        "last_change_at": null,
+        "last_change": null
+      },
+      "server_accepts": false,
+      "client_sends": {
+        "path": "a",
+        "address": null,
+        "last_change_at": null,
+        "last_change": null
+      }
+    },
+    {
+      "name": "bad_address github.com/a#x",
+      "item": {
+        "path": "a",
+        "address": "github.com/a#x",
+        "last_change_at": null,
+        "last_change": null
+      },
+      "server_accepts": false,
+      "client_sends": {
+        "path": "a",
+        "address": null,
+        "last_change_at": null,
+        "last_change": null
+      }
+    },
+    {
+      "name": "bad_address git@github.com:a/b",
+      "item": {
+        "path": "a",
+        "address": "git@github.com:a/b",
+        "last_change_at": null,
+        "last_change": null
+      },
+      "server_accepts": false,
+      "client_sends": {
+        "path": "a",
+        "address": null,
+        "last_change_at": null,
+        "last_change": null
+      }
+    },
+    {
+      "name": "newline_in_message",
+      "item": {
+        "path": "a",
+        "address": null,
+        "last_change_at": null,
+        "last_change": "line one\nline two"
+      },
+      "server_accepts": false,
+      "client_sends": {
+        "path": "a",
+        "address": null,
+        "last_change_at": null,
+        "last_change": "line oneline two"
+      }
+    },
+    {
+      "name": "path_too_long",
+      "item": {
+        "path": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+        "address": null,
+        "last_change_at": null,
+        "last_change": null
+      },
+      "server_accepts": false,
+      "client_sends": null
+    }
+  ]
+}

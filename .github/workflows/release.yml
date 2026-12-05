@@ -1,0 +1,205 @@
+# Signed releases, fully in CI.
+#
+#   push tag vX.Y.Z            -> env dev : build, sign, upload to dev/
+#   workflow_dispatch env=prod -> env prod: copy dev's verified binaries, re-sign for prod, upload to prod/
+#                                 (run it on the tag ref so the certificate SAN stays release.yml@refs/tags/vX.Y.Z)
+#
+# The workflow never fetches, refreshes or commits a Sigstore trust root.
+# Bucket: S3-compatible API; credentials live only in the protected environments
+# releases-dev / releases-prod (deployment rule: tags v*), never in repository secrets.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "Target environment (prod copies the dev release of this tag)"
+        required: true
+        type: choice
+        options: [prod]
+permissions:
+  id-token: write
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+env:
+  COSIGN_RELEASE: v2.5.2
+  BUNDLE_MEDIA_TYPE: application/vnd.dev.sigstore.bundle.v0.3+json
+jobs:
+  release:
+    # Only the public repository releases: bridget-verify pins aiblewmymind/bridget-cli as the signer.
+    if: github.repository == 'aiblewmymind/bridget-cli'
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'releases-prod' || 'releases-dev' }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.RELEASES_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASES_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      S3_ENDPOINT: ${{ secrets.RELEASES_S3_ENDPOINT }}
+      S3_BUCKET: ${{ secrets.RELEASES_S3_BUCKET }}
+    steps:
+      - name: Refuse anything but a semver tag ref
+        id: ref
+        run: |
+          set -euo pipefail
+          ref="${GITHUB_REF}"
+          if [[ ! "$ref" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::release must run on a vX.Y.Z tag ref (got $ref)"; exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then echo "env=prod" >> "$GITHUB_OUTPUT"; else echo "env=dev" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: ${{ env.COSIGN_RELEASE }}
+      - name: Helpers
+        run: |
+          cat > "$RUNNER_TEMP/s3.sh" <<'SH'
+          s3() { aws --endpoint-url "$S3_ENDPOINT" s3 "$@"; }
+          exists() { aws --endpoint-url "$S3_ENDPOINT" s3api head-object --bucket "$S3_BUCKET" --key "$1" >/dev/null 2>&1; }
+          get() { aws --endpoint-url "$S3_ENDPOINT" s3 cp "s3://$S3_BUCKET/$1" "$2" --only-show-errors; }
+          put() { aws --endpoint-url "$S3_ENDPOINT" s3 cp "$1" "s3://$S3_BUCKET/$2" --only-show-errors --cache-control "${3:-public, max-age=300}"; }
+          SH
+
+      # ---------------- dev: build, sign, upload ----------------
+      - name: Build bridget (six targets)
+        if: steps.ref.outputs.env == 'dev'
+        run: |
+          set -euo pipefail
+          v=${{ steps.ref.outputs.version }}
+          mkdir -p out
+          for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*}; arch=${t#*/}; ext=""; [[ $os == windows ]] && ext=".exe"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -buildid= -X github.com/aiblewmymind/bridget-cli/internal/version.Version=$v" \
+              -o "out/bridget-$os-$arch$ext" ./cmd/bridget
+          done
+      - name: Build bridget-verify only on a VERSION bump (write-once verify/v<N>/)
+        if: steps.ref.outputs.env == 'dev'
+        id: verify
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/s3.sh"
+          n=$(cat cmd/bridget-verify/VERSION)
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          test -f "cmd/bridget-verify/trustroot/v$n/trusted_root.json" || { echo "::error::no committed trust root for v$n"; exit 1; }
+          mkdir -p verify
+          if exists "dev/verify/v$n/bridget-verify-linux-amd64"; then
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            get "dev/verify/v$n/bridget-verify-linux-amd64" verify/bridget-verify-linux-amd64
+            chmod +x verify/bridget-verify-linux-amd64
+          else
+            echo "built=true" >> "$GITHUB_OUTPUT"
+            for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+              os=${t%/*}; arch=${t#*/}; ext=""; [[ $os == windows ]] && ext=".exe"
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -buildid=" \
+                -o "verify/bridget-verify-$os-$arch$ext" ./cmd/bridget-verify
+            done
+          fi
+      - name: Write release.json
+        if: steps.ref.outputs.env == 'dev'
+        run: |
+          set -euo pipefail
+          cd out
+          v=${{ steps.ref.outputs.version }}
+          files=$(for f in bridget-*; do printf '"%s":"%s",' "$f" "$(sha256sum "$f" | cut -d' ' -f1)"; done)
+          printf '{"version":"%s","env":"dev","files":{%s}}' "$v" "${files%,}" | jq -c . > release.json
+          cat release.json
+      - name: Sign release.json (keyless, new bundle format) and check the bundle
+        if: steps.ref.outputs.env == 'dev'
+        run: |
+          set -euo pipefail
+          cd out
+          cosign sign-blob --yes --new-bundle-format --bundle release.json.sigstore.json release.json
+          mt=$(jq -r .mediaType release.json.sigstore.json)
+          [[ "$mt" == "$BUNDLE_MEDIA_TYPE" ]] || { echo "::error::bundle mediaType $mt != $BUNDLE_MEDIA_TYPE"; exit 1; }
+          v=$(../verify/bridget-verify-linux-amd64 --env dev release.json release.json.sigstore.json bridget-linux-amd64)
+          [[ "$v" == "${{ steps.ref.outputs.version }}" ]] || { echo "::error::verifier printed $v"; exit 1; }
+      - name: Upload to dev/ (latest.json last)
+        if: steps.ref.outputs.env == 'dev'
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/s3.sh"
+          v=${{ steps.ref.outputs.version }}; n=${{ steps.verify.outputs.n }}
+          if get dev/latest.json latest.prev.json; then
+            prev=$(jq -r .version latest.prev.json)
+            if [[ "$(printf '%s\n%s\n' "$prev" "$v" | sort -V | tail -1)" != "$v" || "$prev" == "$v" ]]; then
+              echo "::error::dev/latest.json already names $prev (>= $v)"; exit 1
+            fi
+          fi
+          exists "dev/$v/release.json" && { echo "::error::dev/$v already exists"; exit 1; }
+          for f in out/bridget-* out/release.json out/release.json.sigstore.json; do put "$f" "dev/$v/$(basename "$f")" "public, max-age=31536000, immutable"; done
+          if [[ "${{ steps.verify.outputs.built }}" == "true" ]]; then
+            for f in verify/bridget-verify-*; do
+              k="dev/verify/v$n/$(basename "$f")"
+              exists "$k" && { echo "::error::$k exists; verify/v<N>/ is write-once"; exit 1; }
+              put "$f" "$k" "public, max-age=31536000, immutable"
+            done
+          fi
+          printf '{"version":"%s","released_at":"%s"}' "$v" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > latest.json
+          put latest.json dev/latest.json "no-cache"
+
+      # ---------------- prod: copy dev's verified build, re-sign ----------------
+      - name: Copy dev release and check every sha256
+        if: steps.ref.outputs.env == 'prod'
+        id: prod
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/s3.sh"
+          v=${{ steps.ref.outputs.version }}; n=$(cat cmd/bridget-verify/VERSION)
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          mkdir -p out verify
+          get "dev/$v/release.json" dev-release.json
+          for f in $(jq -r '.files | keys[]' dev-release.json); do
+            get "dev/$v/$f" "out/$f"
+            want=$(jq -r --arg f "$f" '.files[$f]' dev-release.json)
+            got=$(sha256sum "out/$f" | cut -d' ' -f1)
+            [[ "$want" == "$got" ]] || { echo "::error::$f sha256 mismatch vs dev release.json"; exit 1; }
+          done
+          for os in darwin linux windows; do for arch in amd64 arm64; do
+            ext=""; [[ $os == windows ]] && ext=".exe"; f="bridget-verify-$os-$arch$ext"
+            get "dev/verify/v$n/$f" "verify/$f"
+            if exists "prod/verify/v$n/$f"; then
+              get "prod/verify/v$n/$f" "verify/$f.prod"
+              cmp -s "verify/$f" "verify/$f.prod" || { echo "::error::prod/verify/v$n/$f differs from dev"; exit 1; }
+            fi
+          done; done
+          chmod +x verify/bridget-verify-linux-amd64
+          # the dev manifest must itself verify before it is re-signed for prod
+          get "dev/$v/release.json.sigstore.json" dev-release.json.sigstore.json
+          verify/bridget-verify-linux-amd64 --env dev dev-release.json dev-release.json.sigstore.json out/bridget-linux-amd64 >/dev/null
+          jq -c '.env = "prod"' dev-release.json > out/release.json
+      - name: Sign prod release.json
+        if: steps.ref.outputs.env == 'prod'
+        run: |
+          set -euo pipefail
+          cd out
+          cosign sign-blob --yes --new-bundle-format --bundle release.json.sigstore.json release.json
+          mt=$(jq -r .mediaType release.json.sigstore.json)
+          [[ "$mt" == "$BUNDLE_MEDIA_TYPE" ]] || { echo "::error::bundle mediaType $mt"; exit 1; }
+          ../verify/bridget-verify-linux-amd64 --env prod release.json release.json.sigstore.json bridget-linux-amd64 >/dev/null
+      - name: Upload to prod/ (latest.json last)
+        if: steps.ref.outputs.env == 'prod'
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/s3.sh"
+          v=${{ steps.ref.outputs.version }}; n=${{ steps.prod.outputs.n }}
+          if get prod/latest.json latest.prev.json; then
+            prev=$(jq -r .version latest.prev.json)
+            if [[ "$(printf '%s\n%s\n' "$prev" "$v" | sort -V | tail -1)" != "$v" || "$prev" == "$v" ]]; then
+              echo "::error::prod/latest.json already names $prev (>= $v)"; exit 1
+            fi
+          fi
+          for f in out/bridget-* out/release.json out/release.json.sigstore.json; do put "$f" "prod/$v/$(basename "$f")" "public, max-age=31536000, immutable"; done
+          for f in verify/bridget-verify-*; do
+            [[ "$f" == *.prod ]] && continue
+            k="prod/verify/v$n/$(basename "$f")"
+            exists "$k" || put "$f" "$k" "public, max-age=31536000, immutable"
+          done
+          printf '{"version":"%s","released_at":"%s"}' "$v" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > latest.json
+          put latest.json prod/latest.json "no-cache"

@@ -1,0 +1,2 @@
+# Check out every file byte for byte: signed test fixtures and hash pins break if Windows rewrites line endings.
+* -text

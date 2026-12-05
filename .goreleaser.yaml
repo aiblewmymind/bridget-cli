@@ -1,0 +1,26 @@
+# Cross-compiles bridget for the six targets. Signing and upload happen in release.yml,
+# not here.
+version: 2
+project_name: bridget
+builds:
+  - id: bridget
+    main: ./cmd/bridget
+    binary: bridget
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -buildid= -X github.com/aiblewmymind/bridget-cli/internal/version.Version={{ .Version }}
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    no_unique_dist_dir: true
+    # bridget-<os>-<arch>[.exe], the release file names (Global Constraints)
+    hooks: {}
+archives:
+  - formats: [binary]
+    name_template: "bridget-{{ .Os }}-{{ .Arch }}"
+checksum:
+  disable: true
+release:
+  disable: true
+changelog:
+  disable: true
