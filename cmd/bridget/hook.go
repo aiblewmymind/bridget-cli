@@ -218,9 +218,31 @@ func runHook(ctx context.Context, stdin io.Reader, w io.Writer, label string, cw
 		out.WriteString(bsync.TrashWarning(sz) + "\n")
 	}
 	if berr == nil && brief != "" {
-		out.WriteString("\n" + brief + "\n")
+		out.WriteString(sessionLines(cfg) + "\n" + brief + "\n")
 	}
 	fmt.Fprint(w, truncateLines(out.String(), hookOutputMax))
+}
+
+// contextLine tells the AI the brief below is its Bridget context, so the start line in its
+// global instructions (call my_context first) has nothing left to do in this folder.
+const contextLine = "Your Bridget context for this session is below: the same text Bridget's `my_context` gives. " +
+	"It replaces the `my_context` call your instructions ask for at the start, so don't make that call. " +
+	"The shared files are in this folder: read them directly, using the map to find what you need, " +
+	"and use Bridget's search only for what isn't here."
+
+// agentSyncLine tells the AI the background app keeps the folder current, so it doesn't sync
+// before reading; one sync after a change still shares it at once instead of within a minute.
+const agentSyncLine = "The background app on this computer keeps this folder in sync within about a minute, " +
+	"so read files without running `bridget sync` first. " +
+	"After you change files, run `bridget sync` once so the user's other AIs see the change right away."
+
+// sessionLines is what the hook and `bridget brief` print before the brief.
+func sessionLines(cfg config.Config) string {
+	s := contextLine + "\n"
+	if cfg.Agent == config.AgentOn {
+		s += agentSyncLine + "\n"
+	}
+	return s
 }
 
 // updateLine tells the AI about a newer Bridget; installing stays the user's call.

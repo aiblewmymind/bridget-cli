@@ -3,7 +3,7 @@ name: bridget
 description: Use in any session inside the folder linked to the user's shared context (Bridget), or when the user mentions their shared context, notes, clients or work shared across their AIs. Keeps the folder in step with every other AI the user works with, and says where Bridget's setup guide is when the user asks to set Bridget up.
 ---
 
-<!-- bridget-skill-version: 4 -->
+<!-- bridget-skill-version: 5 -->
 
 # Bridget: the user's shared context folder
 
@@ -13,9 +13,9 @@ The program is `~/.amplifiers/bin/bridget` (Windows: `%USERPROFILE%\.amplifiers\
 
 ## The routine
 
-1. **Before you read files**, run `bridget sync --as "<your name>"` so you see the latest version.
-2. **If no brief is in the conversation yet**, run `bridget brief` and use what's relevant.
-3. **Read files from the folder** directly; they are the shared context.
+1. **Before you read files**, run `bridget sync --as "<your name>"` so you see the latest version. Skip this when the session started by saying the background app keeps this folder in sync: the folder is already current.
+2. **If no brief is in the conversation yet**, run `bridget brief` and use what's relevant. When the session started with the brief, don't call Bridget's `my_context`: it gives the same text.
+3. **Read files from the folder** directly; they are the shared context. The map (`AMPLIFIERS.md`) says where things are.
 4. **After you change files**, and when you finish a task, run `bridget sync --as "<your name>"` again so the user's other AIs see your work.
 5. Documents (PDF, Word, slides, spreadsheets, images) are ordinary files here. Work with them in place. `bridget-documents.md` lists them with when they were added and by which AI.
 6. If sync or the brief says a newer Bridget is available, offer the user once to run `bridget update`. Install it only after a yes.

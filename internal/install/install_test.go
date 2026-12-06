@@ -276,7 +276,7 @@ func TestAgentsBlockReplaceOnlyBetweenMarkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := read(t, p)
-	if !strings.HasPrefix(s, "# Mine\n\nkeep this\n\n<!-- bridget:start v4 -->") || !strings.HasSuffix(s, "<!-- bridget:end -->\n\ntail text\n") || strings.Contains(s, "\nold\n") {
+	if !strings.HasPrefix(s, "# Mine\n\nkeep this\n\n<!-- bridget:start v5 -->") || !strings.HasSuffix(s, "<!-- bridget:end -->\n\ntail text\n") || strings.Contains(s, "\nold\n") {
 		t.Fatal(s)
 	}
 	if len(agentsBlock) > 1500 {

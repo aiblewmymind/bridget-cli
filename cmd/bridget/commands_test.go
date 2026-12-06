@@ -85,7 +85,7 @@ func TestLink_WritesCredentialAndFolderID(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(c.root, "brief.md")); string(b) != "hello" {
 		t.Fatal("first sync")
 	}
-	if b, _ := os.ReadFile(filepath.Join(c.root, "AGENTS.md")); !strings.Contains(string(b), "<!-- bridget:start v4 -->") {
+	if b, _ := os.ReadFile(filepath.Join(c.root, "AGENTS.md")); !strings.Contains(string(b), "<!-- bridget:start v5 -->") {
 		t.Fatal("AGENTS.md block")
 	}
 	if _, err := os.Stat(filepath.Join(c.home, ".claude", "skills", "bridget", "SKILL.md")); err != nil {

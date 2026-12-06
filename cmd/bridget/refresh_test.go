@@ -38,7 +38,7 @@ func TestSync_RefreshesOldSkillAndAgentsBlock(t *testing.T) {
 		t.Fatalf("skill not refreshed: %q", b)
 	}
 	b, _ := os.ReadFile(agents)
-	if !strings.HasPrefix(string(b), "# Mine\n\n<!-- bridget:start v4 -->") || strings.Contains(string(b), "old block") {
+	if !strings.HasPrefix(string(b), "# Mine\n\n<!-- bridget:start v5 -->") || strings.Contains(string(b), "old block") {
 		t.Fatalf("AGENTS.md not refreshed: %q", b)
 	}
 }

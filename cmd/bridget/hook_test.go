@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/aiblewmymind/bridget-cli/internal/config"
 	"github.com/aiblewmymind/bridget-cli/internal/install"
 	"os"
 	"path/filepath"
@@ -367,5 +368,50 @@ func TestLinkHookOnly_PartialInstallSaysBoth(t *testing.T) {
 	}
 	if !strings.Contains(out, "hooks.json wasn't changed") {
 		t.Fatalf("no manual-edit message: %q", out)
+	}
+}
+
+// The hook says its brief replaces the start line's my_context call, and adds the
+// no-sync-before-reading line only when the background app is on.
+func TestHookCmd_SaysBriefReplacesMyContext(t *testing.T) {
+	c := linked(t)
+	out, _ := c.hook(c.root, "startup")
+	if !strings.Contains(out, contextLine+"\n\nTHE BRIEF") || strings.Contains(out, agentSyncLine) {
+		t.Fatalf("%q", out)
+	}
+	if strings.Index(out, "up to date") > strings.Index(out, contextLine) {
+		t.Fatalf("status line must come first: %q", out)
+	}
+}
+
+func TestHookCmd_AgentOnSaysNoSyncBeforeReading(t *testing.T) {
+	c := linked(t)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agent = config.AgentOn
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := c.hook(c.root, "startup")
+	if !strings.Contains(out, contextLine+"\n"+agentSyncLine+"\n\nTHE BRIEF") {
+		t.Fatalf("%q", out)
+	}
+}
+
+func TestHookCmd_ResumeOmitsSessionLines(t *testing.T) {
+	c := linked(t)
+	out, _ := c.hook(c.root, "resume")
+	if strings.Contains(out, contextLine) {
+		t.Fatalf("%q", out)
+	}
+}
+
+func TestBriefCmd_PrintsSessionLines(t *testing.T) {
+	c := linked(t)
+	out, code := c.run("brief")
+	if code != 0 || !strings.Contains(out, contextLine+"\nTHE BRIEF") {
+		t.Fatalf("%d %q", code, out)
 	}
 }

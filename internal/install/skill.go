@@ -192,7 +192,7 @@ func RemoveSkills(extra []string) error {
 }
 
 const (
-	agentsStart = "<!-- bridget:start v4 -->"
+	agentsStart = "<!-- bridget:start v5 -->"
 	agentsEnd   = "<!-- bridget:end -->"
 )
 

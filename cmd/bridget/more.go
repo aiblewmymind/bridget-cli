@@ -92,6 +92,7 @@ func newBriefCmd() *cobra.Command {
 				}
 				return exitWith(5, "")
 			}
+			fmt.Fprint(w, sessionLines(cfg))
 			fmt.Fprintln(w, text)
 			return nil
 		},
