@@ -13,7 +13,7 @@ func addCommands(root *cobra.Command) {
 	root.AddCommand(newSyncCmd(), newStatusCmd(), newLinkCmd(), newUnlinkCmd(), newBriefCmd(), newClaimCmd(), newRestoreCmd(), newUpdateCmd(), newHookCmd(), newSkillCmd(), newAgentCmd())
 }
 
-// updateCheckFor returns the daily update check for sync (set in update.go).
+// updateCheckFor returns the periodic update check for sync (set in update.go).
 var updateCheckFor = func(cfg config.Config) func(ctx context.Context) (string, error) { return nil }
 
 // cleanupOldBinary removes a bridget.old.exe left by a Windows update.

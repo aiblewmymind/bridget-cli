@@ -1,6 +1,6 @@
 // Package agent is the background app's loop: every
 // minute a local change check and a remote change check, a pass when either shows a change,
-// a full pass hourly and on wake, a health report after every pass, and a daily update check:
+// a full pass hourly and on wake, a health report after every pass, and an update check every UpdateEvery:
 // it installs the update only when the user chose automatic updates (config.AutoUpdate), and
 // otherwise reports update_available so the user's AI can ask first.
 package agent
@@ -32,8 +32,19 @@ const (
 	ProbeTimeout = 30 * time.Second
 	// WakeJump: a wall-clock gap between ticks larger than this is a wake from sleep.
 	WakeJump = 2 * Tick
-	// UpdateEvery: the self-update check runs daily (and at once on a 426).
-	UpdateEvery = 24 * time.Hour
+	// UpdateEvery: how often the self-update check runs (and at once on a 426). Every 5 minutes
+	// until Bridget has a stable release, so a hot fix reaches computers with automatic updates
+	// within minutes; one small read of the channel's latest.json each time.
+	// Back to daily (24 h) at the first stable release.
+	UpdateEvery = 5 * time.Minute
+	// InstallRetryEvery: a version whose automatic install failed is tried again only after this
+	// long, so a failing install doesn't download the program every UpdateEvery. A newer version
+	// (a hot fix) installs at the next check.
+	InstallRetryEvery = 24 * time.Hour
+	// RequiredHold: after a 426 the loop makes no change checks or passes for this long (it asks
+	// the server again after it); the update check keeps running every UpdateEvery meanwhile, so
+	// a required version installs as soon as it is released (with automatic updates).
+	RequiredHold = 24 * time.Hour
 	// HealthMaxBytes is the server's limit on JSON.stringify(conditions) (Global Constraints
 	// "Health detail size").
 	HealthMaxBytes = 12000
@@ -81,7 +92,7 @@ type Deps struct {
 	Health func(ctx context.Context, folderID string, body api.HealthBody) error
 	// SaveLastHealth keeps the last report for `bridget agent status`.
 	SaveLastHealth func(service.LastHealth) error
-	// CheckUpdate reads the release channel (Updater.Check), daily and on a 426.
+	// CheckUpdate reads the release channel (Updater.Check), every UpdateEvery and on a 426.
 	CheckUpdate func(ctx context.Context) (UpdateCheck, error)
 	// InstallUpdate installs version, only when config.AutoUpdate is on; updated=true means
 	// the loop exits with ExitRestart (Updater.Install).
@@ -223,10 +234,11 @@ type loop struct {
 	lastTick     time.Time // wall clock (no monotonic reading) when the last sleep began
 	lastPass     time.Time
 	lastUpdate   time.Time
+	loggedLatest string    // the latest version the log last reported, so a check is logged only when it changes
 	updateTick   bool      // the update check already ran this tick
 	lastExeCheck time.Time // the hourly swapped-executable check
 	backoffUntil time.Time // 5xx, 429, offline (cleared on wake)
-	holdUntil    time.Time // 403 disabled (an hour), 426 (until the next daily update check)
+	holdUntil    time.Time // 403 disabled (an hour), 426 (until the next update check)
 	chFails      int       // consecutive change-check failures
 	passFails    int       // consecutive pass failures
 	readOnly     bool      // 403 pro_required: passes run hourly, read-only
@@ -239,6 +251,7 @@ type loop struct {
 	check         *UpdateCheck
 	badVersion    string
 	installFailed *api.UpdateFailed
+	installTried  time.Time // when the failed install in installFailed was tried
 	updateMode    bool
 	minVersion    string
 	lastReport    time.Time // the last health post attempted
@@ -527,7 +540,7 @@ func (l *loop) wait(retryAfter time.Duration, fails *int) time.Duration {
 	return d
 }
 
-// updateCheck is the daily update check (and a 426's): it reads the release channel and, only
+// updateCheck is the periodic update check (and a 426's): it reads the release channel and, only
 // when the user chose automatic updates, installs a newer version (ErrRestart after an
 // install). Without automatic updates nothing installs: the newer version is reported as
 // update_available{required: false} in every health post until it is installed (D4 revised).
@@ -543,9 +556,15 @@ func (l *loop) updateCheck(ctx context.Context, cfg config.Config, now time.Time
 		l.logf("update check failed: %v", err) // keep what the last check found
 	case !c.Newer:
 		l.check, l.installFailed = &c, nil
+		if c.Latest != l.loggedLatest {
+			l.logf("update check: %s is the latest release; nothing to install", c.Latest)
+			l.loggedLatest = c.Latest
+		}
 	case c.Refused():
 		l.check, l.installFailed = &c, nil
 		l.logf("Bridget %s is out, but %s stopped working here, so it isn't installed", c.Latest, c.BadVersion)
+	case cfg.AutoUpdate && l.installFailed != nil && l.installFailed.Version == clip(c.Latest, 64) && now.Sub(l.installTried) < InstallRetryEvery:
+		l.check = &c // this version failed to install recently: keep reporting it, retry later
 	case cfg.AutoUpdate:
 		l.check = &c
 		updated, ierr := l.d.InstallUpdate(ctx, c.Latest)
@@ -561,6 +580,7 @@ func (l *loop) updateCheck(ctx context.Context, cfg config.Config, now time.Time
 		case errors.As(ierr, &uf):
 			l.logf("update failed: %v", uf)
 			l.installFailed = &api.UpdateFailed{Version: clip(uf.Version, 64), ReasonCode: uf.Code, Reason: clip(uf.Reason, 200)}
+			l.installTried = now
 		case ierr != nil:
 			l.logf("update not installed: %v", ierr)
 		}
@@ -633,7 +653,7 @@ func (l *loop) updateJSON(cfg config.Config) string {
 var semverRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
 // updateRequired handles a 426: check for an update now (once per tick; it installs only with
-// automatic updates), then hold until the next daily check, reporting the update conditions
+// automatic updates), then hold until the next update check, reporting the update conditions
 // hourly and making no other calls. Review Focus 5: a refused version is never
 // reinstalled, so this never loops.
 func (l *loop) updateRequired(ctx context.Context, cfg config.Config, now time.Time, min string) error {
@@ -644,7 +664,7 @@ func (l *loop) updateRequired(ctx context.Context, cfg config.Config, now time.T
 			return err
 		}
 	}
-	l.holdUntil = l.lastUpdate.Add(UpdateEvery)
+	l.holdUntil = l.lastUpdate.Add(RequiredHold)
 	return l.report(ctx, cfg, now, false)
 }
 

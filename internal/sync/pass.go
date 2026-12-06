@@ -38,7 +38,7 @@ type Options struct {
 	Attr         scan.AttrReader
 	Fail         func(op string) bool // test failpoint passed to the executor
 	Now          func() time.Time
-	// UpdateCheck returns the newest released version.
+	// UpdateCheck returns the newest released version (checked every UpdateCheckEvery).
 	UpdateCheck func(ctx context.Context) (string, error)
 	// Between runs after classify, before execute (tests: an edit mid-pass).
 	Between     func()
@@ -358,7 +358,7 @@ func passLocked(ctx context.Context, o Options, retried bool) (Report, error) {
 	}
 	rep.NotSynced = notSynced(plan, res)
 	// Daily update check, never blocking or changing the exit code.
-	rep.UpdateAvailable = dailyUpdateCheck(ctx, o)
+	rep.UpdateAvailable = periodicUpdateCheck(ctx, o)
 	return rep, nil
 }
 
@@ -389,7 +389,12 @@ func notSynced(p classify.Plan, r exec.Result) []classify.Skipped {
 	return out
 }
 
-func dailyUpdateCheck(ctx context.Context, o Options) string {
+// UpdateCheckEvery: how often a sync (the session-start hook, `bridget sync`) reads the release
+// channel. Every 5 minutes until Bridget has a stable release, so a hot fix is offered within
+// minutes; back to 24 h at the first stable release, with agent.UpdateEvery.
+const UpdateCheckEvery = 5 * time.Minute
+
+func periodicUpdateCheck(ctx context.Context, o Options) string {
 	if o.UpdateCheck == nil {
 		return o.Config.UpdateAvailable
 	}
@@ -398,7 +403,7 @@ func dailyUpdateCheck(ctx context.Context, o Options) string {
 		return ""
 	}
 	now := o.now()
-	if now.Sub(time.Unix(cfg.LastUpdateCheck, 0)) < 24*time.Hour {
+	if now.Sub(time.Unix(cfg.LastUpdateCheck, 0)) < UpdateCheckEvery {
 		return cfg.UpdateAvailable
 	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)

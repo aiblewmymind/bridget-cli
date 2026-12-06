@@ -184,7 +184,7 @@ func agentDeps(lg *agent.Log, u *agent.Updater) agent.Deps {
 			}
 			return bsync.Pass(ctx, bsync.Options{Config: cfg, Label: agentLabel, Client: c, LockWait: agent.LockWait, Background: true})
 		},
-		// The loop checks daily; it calls InstallUpdate only when the user chose automatic
+		// The loop checks every agent.UpdateEvery; it calls InstallUpdate only when the user chose automatic
 		// updates (config.AutoUpdate, read every tick), and otherwise reports update_available.
 		CheckUpdate:   u.Check,
 		InstallUpdate: u.Install,

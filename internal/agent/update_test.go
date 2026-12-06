@@ -239,7 +239,7 @@ func TestStartsClearedByPassOrWindow(t *testing.T) {
 }
 
 // Review Focus 5: after a rollback, Latest == badVersion is never installed again, even on a
-// 426; the loop reports update_failed and waits for the daily check. A newer version installs.
+// 426; the loop reports update_failed and keeps checking every UpdateEvery. A newer version installs.
 func TestRolledBackNeverReinstallsBadVersion(t *testing.T) {
 	w := newReleaseWorld(t, "0.2.0")
 	os.WriteFile(release.Installed("linux"), []byte("program 0.1.0"), 0o755)
@@ -256,8 +256,8 @@ func TestRolledBackNeverReinstallsBadVersion(t *testing.T) {
 	if w.staged != 0 || readFile(t, release.Installed("linux")) != "program 0.1.0" {
 		t.Fatalf("the bad version was fetched or installed (staged runs %d)", w.staged)
 	}
-	if f.updateCalls != 2 {
-		t.Fatalf("self-update ran %d times in 25 h, want 2 (start, then daily)", f.updateCalls)
+	if want := checksIn(f.maxTicks); f.updateCalls != want {
+		t.Fatalf("self-update ran %d times in 25 h, want %d (every UpdateEvery)", f.updateCalls, want)
 	}
 	if len(f.health) == 0 {
 		t.Fatal("no health report")

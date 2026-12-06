@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	gosync "sync"
 	"sync/atomic"
@@ -550,16 +552,16 @@ func (f *fake) lastUpdateDue(t *testing.T) {
 }
 
 // Review Focus 5's loop half: a 426 with nothing installable (automatic updates on) reports
-// update_available{required} with update_failed{no_release}, re-checks daily instead of
-// looping, and runs no pass.
+// update_available{required} with update_failed{no_release}, re-checks the channel every
+// UpdateEvery, asks the server again only after RequiredHold, and runs no pass.
 func TestUpdateRequiredWithoutUpdateWaitsDaily(t *testing.T) {
 	f := newFake()
 	f.cfg.AutoUpdate = true
 	f.maxTicks = 1500
 	f.changesErr = func() error { return &api.Error{Status: 426, Extra: map[string]any{"min_client_version": "2.0.0"}} }
 	f.run(t)
-	if f.updateCalls != 2 {
-		t.Fatalf("update checks %d in 25 h, want 2 (start, then daily)", f.updateCalls)
+	if want := checksIn(f.maxTicks); f.updateCalls != want {
+		t.Fatalf("update checks %d in 25 h, want %d (every UpdateEvery)", f.updateCalls, want)
 	}
 	if got := minutes(f.changesAt); !eqInts(got, []int{0, 1440}) {
 		t.Fatalf("change checks at %v", got)
@@ -751,6 +753,7 @@ func TestUpdateRequiredBannedVersion(t *testing.T) {
 	}
 }
 
+// A failed automatic install is retried after InstallRetryEvery, not at every check.
 func TestDailySelfUpdate(t *testing.T) {
 	f := newFake()
 	f.cfg.AutoUpdate = true
@@ -760,8 +763,8 @@ func TestDailySelfUpdate(t *testing.T) {
 		return false, &UpdateFailure{Version: v, Code: api.UpdateFailedInstall, Reason: "the new Bridget didn't start"}
 	}
 	f.run(t)
-	if f.updateCalls != 2 || len(f.installs) != 2 {
-		t.Fatalf("checks %d installs %v", f.updateCalls, f.installs)
+	if f.updateCalls != checksIn(f.maxTicks) || len(f.installs) != 2 {
+		t.Fatalf("checks %d installs %v, want %d checks and 2 installs (start, then a day later)", f.updateCalls, f.installs, checksIn(f.maxTicks))
 	}
 	var withFail int
 	for _, h := range f.health {
@@ -786,8 +789,37 @@ func TestDailySelfUpdateRestarts(t *testing.T) {
 	if err := f.run(t); !errors.Is(err, ErrRestart) {
 		t.Fatalf("Run = %v", err)
 	}
-	if got := f.ticks; got != 1440 {
-		t.Fatalf("restarted after %d ticks, want 1440", got)
+	if want := int(UpdateEvery / Tick); f.ticks != want {
+		t.Fatalf("restarted after %d ticks, want %d (the second check)", f.ticks, want)
+	}
+}
+
+// checksIn is how many update checks a run of ticks one-minute ticks makes: one at start, then
+// one every UpdateEvery.
+func checksIn(ticks int) int { return ticks / int(UpdateEvery/Tick) }
+
+// A hot fix: after 1.9.0 failed to install, 1.9.1 appears and installs at the next check.
+func TestHotFixInstallsAfterFailedInstall(t *testing.T) {
+	f := newFake()
+	f.cfg.AutoUpdate = true
+	f.maxTicks = 60
+	f.check = func() (UpdateCheck, error) {
+		if f.updateCalls <= 1 {
+			return UpdateCheck{Latest: "1.9.0", Newer: true}, nil
+		}
+		return UpdateCheck{Latest: "1.9.1", Newer: true}, nil
+	}
+	f.install = func(v string) (bool, error) {
+		if v == "1.9.0" {
+			return false, &UpdateFailure{Version: v, Code: api.UpdateFailedInstall, Reason: "the new Bridget didn't start"}
+		}
+		return true, nil
+	}
+	if err := f.run(t); !errors.Is(err, ErrRestart) {
+		t.Fatalf("Run = %v", err)
+	}
+	if strings.Join(f.installs, ",") != "1.9.0,1.9.1" || f.ticks != int(UpdateEvery/Tick) {
+		t.Fatalf("installs %v after %d ticks", f.installs, f.ticks)
 	}
 }
 
@@ -947,5 +979,32 @@ func TestHealthOutageDoesNotDelayTriggeredPass(t *testing.T) {
 	}
 	if f.passOKs != 3 {
 		t.Fatalf("PassOK ran %d times, want once per completed pass", f.passOKs)
+	}
+}
+
+// A check that finds nothing new is logged once, and again only when the latest version
+// changes, so a check every UpdateEvery doesn't fill the log.
+func TestNothingNewLoggedOnlyWhenItChanges(t *testing.T) {
+	f := newFake()
+	f.maxTicks = 30
+	f.check = func() (UpdateCheck, error) {
+		if f.updateCalls <= 3 {
+			return UpdateCheck{Latest: "1.0.0"}, nil
+		}
+		return UpdateCheck{Latest: "1.0.1"}, nil
+	}
+	p := filepath.Join(t.TempDir(), "agent.log")
+	d := f.deps()
+	d.Log = OpenLog(p)
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), d) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("loop did not stop")
+	}
+	b, _ := os.ReadFile(p)
+	if n := strings.Count(string(b), "update check: "); n != 2 {
+		t.Fatalf("logged %d update checks, want 2 (1.0.0 once, 1.0.1 once):\n%s", n, b)
 	}
 }
