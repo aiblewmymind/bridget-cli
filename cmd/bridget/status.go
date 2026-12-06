@@ -7,6 +7,7 @@ import (
 
 	"github.com/aiblewmymind/bridget-cli/internal/config"
 	"github.com/aiblewmymind/bridget-cli/internal/out"
+	"github.com/aiblewmymind/bridget-cli/internal/service"
 	bsync "github.com/aiblewmymind/bridget-cli/internal/sync"
 	"github.com/aiblewmymind/bridget-cli/internal/version"
 	"github.com/spf13/cobra"
@@ -33,6 +34,7 @@ func newStatusCmd() *cobra.Command {
 				return err
 			}
 			w := cmd.OutOrStdout()
+			agentInstalled, agentRunning, _ := service.Status()
 			if asJSON {
 				p := r.Plan
 				fmt.Fprintln(w, out.Marshal(map[string]any{
@@ -42,6 +44,7 @@ func newStatusCmd() *cobra.Command {
 					"conflicts": r.Conflicts, "held": r.Held, "not_synced": out.Summarise(r.NotSynced),
 					"projects": r.Projects, "projects_omitted": r.ProjectsOmitted, "trash_bytes": r.TrashBytes,
 					"trash_warning": r.TrashWarning, "update_available": cfg.UpdateAvailable,
+					"agent": map[string]any{"choice": cfg.Agent, "installed": agentInstalled, "running": agentRunning},
 				}))
 				return nil
 			}
@@ -77,6 +80,7 @@ func newStatusCmd() *cobra.Command {
 			for _, d := range r.ProjectsOmitted {
 				printf(w, "Code project (not listed, over 100): %s\n", d)
 			}
+			printf(w, "%s\n", agentLine(cfg.Agent, agentInstalled, agentRunning))
 			printf(w, "Safety copies: %s\n", humanBytes(r.TrashBytes))
 			if r.TrashWarning != "" {
 				printf(w, "%s\n", r.TrashWarning)
@@ -92,4 +96,17 @@ func newStatusCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "machine-readable output")
 	return cmd
+}
+
+// agentLine is the background app's state in one line for `bridget status`.
+func agentLine(choice string, installed, running bool) string {
+	switch {
+	case installed && running:
+		return "Background app: on and running (keeps this folder in sync within about a minute)."
+	case installed:
+		return "Background app: installed, not running right now."
+	case choice == config.AgentOff:
+		return "Background app: off. To turn it on, run `bridget agent install`."
+	}
+	return "Background app: not installed. To turn it on, run `bridget agent install`."
 }

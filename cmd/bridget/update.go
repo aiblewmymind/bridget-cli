@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"io"
+	"os"
 	"runtime"
 	"strings"
+	"time"
 
+	"github.com/aiblewmymind/bridget-cli/internal/agent"
 	"github.com/aiblewmymind/bridget-cli/internal/config"
 	"github.com/aiblewmymind/bridget-cli/internal/install"
-	"github.com/aiblewmymind/bridget-cli/internal/paths"
 	"github.com/aiblewmymind/bridget-cli/internal/release"
+	"github.com/aiblewmymind/bridget-cli/internal/service"
 	"github.com/aiblewmymind/bridget-cli/internal/verifyver"
 	"github.com/aiblewmymind/bridget-cli/internal/version"
 	"github.com/spf13/cobra"
@@ -19,8 +22,15 @@ import (
 
 var newReleaseClient = func() *release.Client { return &release.Client{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH} }
 
+// restartLine says how to restart the background app when `bridget update` couldn't.
+const restartLine = "The background app keeps running the old version until it restarts: log out and back in, or run `bridget agent install`."
+
+// updateNow is the clock `bridget update` records the update with (tests replace it).
+var updateNow = time.Now
+
 func newUpdateCmd() *cobra.Command {
-	return &cobra.Command{
+	var force bool
+	cmd := &cobra.Command{
 		Use:   "update",
 		Short: "Install the newest Bridget (signature-checked)",
 		Args:  cobra.NoArgs,
@@ -45,33 +55,100 @@ func newUpdateCmd() *cobra.Command {
 				fmt.Fprintln(w, "You already have the latest Bridget.")
 				return nil
 			}
-			tmp := filepath.Join(paths.Bin(), "bridget.new"+exeSuffix())
-			if err := rc.Fetch(cmd.Context(), cfg.Server, cfg.Releases, latest, cfg.Env, installedVersion(), tmp); err != nil {
-				if errors.Is(err, release.ErrCheck) {
+			rec, err := agent.LoadUpdateRecord()
+			if err != nil {
+				return exitWith(1, "Couldn't read Bridget's update record: "+err.Error())
+			}
+			// A8: a version that stopped working here and was rolled back isn't installed
+			// again unless the user insists.
+			if rec.BadVersion != "" && !verifyver.Newer(latest, rec.BadVersion) && !force {
+				return exitWith(1, fmt.Sprintf("Bridget %s stopped working on this computer and was rolled back, so it isn't installed again. A fixed version will follow; to install %s anyway, run `bridget update --force`.", rec.BadVersion, latest))
+			}
+			if err := rc.Apply(cmd.Context(), cfg.Server, cfg.Releases, latest, cfg.Env, installedVersion()); err != nil {
+				switch {
+				case errors.Is(err, release.ErrCheck):
 					return exitWith(5, release.ErrCheck.Error())
+				case errors.Is(err, release.ErrBusy):
+					return exitWith(1, "Another Bridget update is running; try again in a minute.")
 				}
 				return exitWith(1, "The update wasn't installed: "+err.Error())
 			}
-			if err := release.Install(tmp, runtime.GOOS); err != nil {
-				return exitWith(1, "The update wasn't installed: "+err.Error())
+			// A8: arm the crash guard for the new version, as the background app's own update
+			// does: a version that keeps stopping right after this update is rolled back.
+			if force && rec.BadVersion != "" && !verifyver.Newer(latest, rec.BadVersion) {
+				rec.BadVersion = ""
 			}
-			_ = install.Skill()
-			if cfg.Folder != "" {
-				_ = install.AgentsBlock(cfg.Folder, cfg.FolderID)
+			rec.Version, rec.Updated, rec.Started = latest, updateNow().UTC(), nil
+			if err := agent.SaveUpdateRecord(rec); err != nil {
+				fmt.Fprintf(w, "Couldn't record the update (%v); a broken update won't be rolled back automatically.\n", err)
 			}
-			cfg.UpdateAvailable = ""
-			_ = config.Save(cfg)
+			afterUpdate(cfg)
 			fmt.Fprintf(w, "Bridget is now %s.\n", latest)
+			restartAgent(w)
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&force, "force", false, "install even a version that stopped working here and was rolled back")
+	return cmd
 }
 
-func exeSuffix() string {
-	if runtime.GOOS == "windows" {
-		return ".exe"
+// restartAgent restarts an installed background app so it runs the new binary. A failed
+// restart doesn't fail the update: it prints how to restart, and the app's own hourly
+// executable check restarts it too.
+func restartAgent(w io.Writer) {
+	installed, _, err := service.Status()
+	if err != nil {
+		fmt.Fprintln(w, restartLine) // can't tell whether it runs: say how, just in case
+		return
 	}
-	return ""
+	if !installed {
+		return
+	}
+	if err := service.Restart(); err != nil {
+		fmt.Fprintln(w, restartLine)
+	}
+}
+
+// afterUpdate is the follow-up to an installed update, for `bridget update` and the
+// background app alike: the skill, the AGENTS.md block, and no more update notice.
+func afterUpdate(cfg config.Config) {
+	_ = install.Skill()
+	if cfg.Folder != "" {
+		_ = install.AgentsBlock(cfg.Folder, cfg.FolderID)
+	}
+	if cur, err := config.Load(); err == nil {
+		cfg = cur
+	}
+	cfg.UpdateAvailable = ""
+	_ = config.Save(cfg)
+}
+
+// newAgentUpdater is the background app's self-update, on the same fetch, verify, staged
+// check, bridget.prev and install path as `bridget update` (release.Client.Apply).
+var newAgentUpdater = func() *agent.Updater {
+	return &agent.Updater{
+		Release:      newReleaseClient(),
+		Current:      version.Version,
+		Installed:    installedVersion(),
+		Restore:      func() error { return release.RestorePrevious(runtime.GOOS) },
+		Running:      runningInstalled,
+		AfterInstall: afterUpdate,
+	}
+}
+
+// runningInstalled reports whether this process is ~/.amplifiers/bin/bridget, the binary an
+// update replaces.
+func runningInstalled() bool {
+	exe, err := service.Exe()
+	if err != nil {
+		return false
+	}
+	a, err := os.Stat(exe)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(release.Installed(runtime.GOOS))
+	return err == nil && os.SameFile(a, b)
 }
 
 // installedVersion is this binary's version, or "" for a dev build (first-install rules).

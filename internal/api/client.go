@@ -557,3 +557,37 @@ func Exchange(ctx context.Context, httpc *http.Client, server, code, host string
 	}
 	return string(b), nil
 }
+
+// Changes is GET /v1/changes (the background app's change check). A non-holder gets 409
+// claim_held (IsClaimHeld).
+func (c *Client) Changes(ctx context.Context, folderID string) (ChangesResp, error) {
+	var r ChangesResp
+	err := c.do(ctx, http.MethodGet, base+"/changes?folder_id="+url.QueryEscape(folderID), nil, &r)
+	if err != nil {
+		return ChangesResp{}, err
+	}
+	return r, nil
+}
+
+// Health is POST /v1/health: the background app's report for folderID. It sends
+// exactly one of unlinked, agent "off" or conditions; a body with more than one set returns
+// ErrHealthBody without sending. A 400 means the body was refused and must not be retried; a
+// non-holder gets 409 claim_held (IsClaimHeld).
+func (c *Client) Health(ctx context.Context, folderID string, h HealthBody) error {
+	body := map[string]any{"folder_id": folderID}
+	switch {
+	case h.Unlinked && !h.AgentOff && h.Conditions == nil:
+		body["unlinked"] = true
+	case h.AgentOff && !h.Unlinked && h.Conditions == nil:
+		body["agent"] = "off"
+	case !h.Unlinked && !h.AgentOff:
+		if h.Conditions == nil {
+			body["conditions"] = Conditions{}
+		} else {
+			body["conditions"] = h.Conditions
+		}
+	default:
+		return ErrHealthBody
+	}
+	return c.do(ctx, http.MethodPost, base+"/health", body, nil)
+}

@@ -1,12 +1,20 @@
 # Signed releases, fully in CI.
 #
-#   push tag vX.Y.Z            -> env dev : build, sign, upload to dev/
-#   workflow_dispatch env=prod -> env prod: copy dev's verified binaries, re-sign for prod, upload to prod/
+#   push tag vX.Y.Z            -> build (Linux): the six bridget targets
+#                              -> sign-macos (macOS, env dev): Developer ID signing and notarization
+#                                 of the two darwin bridget binaries; signing changes the bytes, so it
+#                                 runs before any sha256
+#                              -> release (env dev): sha256s, release.json, cosign, upload to dev/
+#   workflow_dispatch env=prod -> release (env prod): copy dev's verified (already Apple-signed)
+#                                 binaries, re-sign release.json for prod, upload to prod/. Nothing is
+#                                 rebuilt or re-signed by Apple on this path.
 #                                 (run it on the tag ref so the certificate SAN stays release.yml@refs/tags/vX.Y.Z)
 #
+# cosign runs only in this file, so the Sigstore identity bridget-verify pins is unchanged.
 # The workflow never fetches, refreshes or commits a Sigstore trust root.
 # Bucket: S3-compatible API; credentials live only in the protected environments
-# releases-dev / releases-prod (deployment rule: tags v*), never in repository secrets.
+# releases-dev / releases-prod (deployment rule: tags v*), never in repository secrets. The Apple
+# signing secrets live only in releases-dev (the prod path never signs a binary).
 name: release
 on:
   push:
@@ -27,10 +35,194 @@ concurrency:
 env:
   COSIGN_RELEASE: v2.5.2
   BUNDLE_MEDIA_TYPE: application/vnd.dev.sigstore.bundle.v0.3+json
+  DARWIN_BINARIES: bridget-darwin-amd64 bridget-darwin-arm64
 jobs:
+  # ---------------- dev: build (Linux, no secrets) ----------------
+  build:
+    # Only the public repository releases: bridget-verify pins aiblewmymind/bridget-cli as the signer.
+    if: github.repository == 'aiblewmymind/bridget-cli' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse anything but a semver tag ref
+        id: ref
+        run: |
+          set -euo pipefail
+          ref="${GITHUB_REF}"
+          if [[ ! "$ref" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::release must run on a vX.Y.Z tag ref (got $ref)"; exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build bridget (six targets)
+        run: |
+          set -euo pipefail
+          v=${{ steps.ref.outputs.version }}
+          mkdir -p out/darwin out/other
+          for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*}; arch=${t#*/}; ext=""; [[ $os == windows ]] && ext=".exe"
+            dir=other; [[ $os == darwin ]] && dir=darwin
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -buildid= -X github.com/aiblewmymind/bridget-cli/internal/version.Version=$v" \
+              -o "out/$dir/bridget-$os-$arch$ext" ./cmd/bridget
+          done
+      # sign-macos receives only the two darwin bridget binaries; bridget-verify is never signed
+      # (its bytes are pinned write-once by the server's verify pins).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridget-darwin-unsigned
+          path: out/darwin/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridget-other
+          path: out/other/
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------- dev: Developer ID signing and notarization (macOS) ----------------
+  sign-macos:
+    if: github.repository == 'aiblewmymind/bridget-cli' && github.event_name == 'push'
+    needs: build
+    runs-on: macos-latest
+    environment: releases-dev
+    permissions:
+      contents: read
+    outputs:
+      sha256-amd64: ${{ steps.done.outputs.sha256-amd64 }}
+      sha256-arm64: ${{ steps.done.outputs.sha256-arm64 }}
+    env:
+      IDENTIFIER: com.aiblewmymind.bridget # the macOS identity; never changes
+    steps:
+      - name: Paths for the temporary keychain and notary key
+        run: |
+          echo "KEYCHAIN=$RUNNER_TEMP/bridget-signing.keychain-db" >> "$GITHUB_ENV"
+          echo "NOTARY_KEY=$RUNNER_TEMP/notary-key.p8" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: bridget-darwin-unsigned
+          path: darwin
+      - name: Check the hand-off holds exactly the two darwin binaries
+        run: |
+          set -euo pipefail
+          got=$(cd darwin && find . -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')
+          # shellcheck disable=SC2086 # a space-separated list, split on purpose
+          want=$(printf '%s\n' $DARWIN_BINARIES | sort | tr '\n' ' ')
+          [[ "$got" == "$want" ]] || { echo "::error::expected '$want', got '$got'"; exit 1; }
+      - name: Import the Developer ID certificate into a temporary keychain
+        env:
+          P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for v in P12 P12_PASSWORD TEAM_ID; do [[ -n "${!v}" ]] || { echo "::error::Apple signing secret for $v is not set in this environment"; exit 1; }; done
+          kpass=$(openssl rand -base64 32)
+          p12="$RUNNER_TEMP/developer-id.p12"
+          printf '%s' "$P12" | base64 --decode > "$p12"
+          security create-keychain -p "$kpass" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$kpass" "$KEYCHAIN"
+          security import "$p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kpass" "$KEYCHAIN" >/dev/null
+          # put it first in the search list, keeping the existing keychains
+          existing=$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KEYCHAIN" $existing
+          # exactly one Developer ID Application identity in the keychain
+          ids=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep 'Developer ID Application' || true)
+          n=$(printf '%s' "$ids" | grep -c . || true)
+          [[ "$n" == "1" ]] || { echo "::error::expected one Developer ID Application identity in the keychain, found $n"; exit 1; }
+          # its team is the "(TEAMID)" suffix of the name, and must equal APPLE_TEAM_ID exactly
+          team=$(sed -n 's/.*(\([A-Z0-9]*\))"[[:space:]]*$/\1/p' <<<"$ids")
+          [[ -n "$team" && "$team" == "$TEAM_ID" ]] || { echo "::error::the Developer ID identity's team ($team) is not APPLE_TEAM_ID"; exit 1; }
+          # sign with this exact identity (its SHA-1 hash), never a name match
+          hash=$(awk '{print $2}' <<<"$ids")
+          [[ "$hash" =~ ^[0-9A-F]{40}$ ]] || { echo "::error::couldn't read the identity hash"; exit 1; }
+          echo "SIGN_IDENTITY=$hash" >> "$GITHUB_ENV"
+      - name: Sign (hardened runtime, secure timestamp, fixed identifier)
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          cd darwin
+          for f in $DARWIN_BINARIES; do
+            codesign --force --options runtime --timestamp --identifier "$IDENTIFIER" \
+              --keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY" "$f"
+            codesign --verify --strict --verbose=2 "$f"
+            info=$(codesign -dvv "$f" 2>&1)
+            grep -qx "Identifier=$IDENTIFIER" <<<"$info" || { echo "::error::$f: identifier is not $IDENTIFIER"; exit 1; }
+            grep -qx "TeamIdentifier=$TEAM_ID" <<<"$info" || { echo "::error::$f: team is not APPLE_TEAM_ID"; exit 1; }
+            grep -q '^CodeDirectory.*flags=.*(runtime)' <<<"$info" || { echo "::error::$f: hardened runtime missing"; exit 1; }
+            grep -q '^Timestamp=' <<<"$info" || { echo "::error::$f: secure timestamp missing"; exit 1; }
+          done
+      - name: Notarize (zip submission; a bare binary can't be stapled, Gatekeeper checks online)
+        env:
+          P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for v in P8 KEY_ID ISSUER; do [[ -n "${!v}" ]] || { echo "::error::Apple notary secret for $v is not set in this environment"; exit 1; }; done
+          # the .p8 file's text; a base64 encoding of it is accepted too
+          if [[ "$P8" == *"-----BEGIN"* ]]; then printf '%s\n' "$P8" > "$NOTARY_KEY"; else printf '%s' "$P8" | base64 --decode > "$NOTARY_KEY"; fi
+          chmod 600 "$NOTARY_KEY"
+          cd darwin
+          for f in $DARWIN_BINARIES; do
+            zip="$RUNNER_TEMP/$f.zip"
+            ditto -c -k --keepParent "$f" "$zip"
+            out=$(xcrun notarytool submit "$zip" --key "$NOTARY_KEY" --key-id "$KEY_ID" --issuer "$ISSUER" \
+              --wait --timeout 1h --output-format json) || true
+            echo "$f: $out"
+            status=$(jq -r '.status // empty' <<<"$out" 2>/dev/null || true)
+            id=$(jq -r '.id // empty' <<<"$out" 2>/dev/null || true)
+            if [[ "$status" != "Accepted" ]]; then
+              [[ -n "$id" ]] && xcrun notarytool log "$id" --key "$NOTARY_KEY" --key-id "$KEY_ID" --issuer "$ISSUER" || true
+              echo "::error::$f: notarization status '${status:-none}' (want Accepted)"; exit 1
+            fi
+            rm -f "$zip"
+          done
+      - name: Check the signed binaries and record their sha256
+        id: done
+        run: |
+          set -euo pipefail
+          cd darwin
+          for f in $DARWIN_BINARIES; do codesign --verify --strict --verbose=2 "$f"; done
+          # the runner is arm64: the signed arm64 binary must still start under the hardened runtime
+          chmod +x bridget-darwin-arm64
+          # and still be the build of this tag
+          got=$(./bridget-darwin-arm64 version)
+          want="bridget ${GITHUB_REF#refs/tags/v} darwin/arm64"
+          [[ "$got" == "$want" ]] || { echo "::error::signed binary reports '$got', want '$want'"; exit 1; }
+          echo "sha256-amd64=$(shasum -a 256 bridget-darwin-amd64 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "sha256-arm64=$(shasum -a 256 bridget-darwin-arm64 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridget-darwin-signed
+          path: darwin/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Remove the keychain and the notary key
+        if: always()
+        run: |
+          security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          rm -f "$NOTARY_KEY" "$RUNNER_TEMP"/*.p12 "$RUNNER_TEMP"/*.zip
+
+  # ---------------- hash, manifest, cosign, upload (dev and prod) ----------------
   release:
     # Only the public repository releases: bridget-verify pins aiblewmymind/bridget-cli as the signer.
-    if: github.repository == 'aiblewmymind/bridget-cli'
+    # dev runs after build and sign-macos succeed; prod (workflow_dispatch) skips both and copies dev.
+    needs: [build, sign-macos]
+    if: >-
+      !cancelled() && github.repository == 'aiblewmymind/bridget-cli' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (needs.build.result == 'success' && needs.sign-macos.result == 'success'))
     runs-on: ubuntu-latest
     environment: ${{ github.event_name == 'workflow_dispatch' && 'releases-prod' || 'releases-dev' }}
     env:
@@ -66,19 +258,32 @@ jobs:
           put() { aws --endpoint-url "$S3_ENDPOINT" s3 cp "$1" "s3://$S3_BUCKET/$2" --only-show-errors --cache-control "${3:-public, max-age=300}"; }
           SH
 
-      # ---------------- dev: build, sign, upload ----------------
-      - name: Build bridget (six targets)
+      # ---------------- dev: collect the build, hash, sign, upload ----------------
+      - name: Collect the Linux and Windows binaries
         if: steps.ref.outputs.env == 'dev'
+        uses: actions/download-artifact@v4
+        with:
+          name: bridget-other
+          path: out
+      - name: Collect the Apple-signed darwin binaries
+        if: steps.ref.outputs.env == 'dev'
+        uses: actions/download-artifact@v4
+        with:
+          name: bridget-darwin-signed
+          path: out
+      - name: Check the hand-off (six binaries; darwin bytes are the ones sign-macos signed)
+        if: steps.ref.outputs.env == 'dev'
+        env:
+          SHA_AMD64: ${{ needs.sign-macos.outputs.sha256-amd64 }}
+          SHA_ARM64: ${{ needs.sign-macos.outputs.sha256-arm64 }}
         run: |
           set -euo pipefail
-          v=${{ steps.ref.outputs.version }}
-          mkdir -p out
-          for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
-            os=${t%/*}; arch=${t#*/}; ext=""; [[ $os == windows ]] && ext=".exe"
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
-              -ldflags "-s -w -buildid= -X github.com/aiblewmymind/bridget-cli/internal/version.Version=$v" \
-              -o "out/bridget-$os-$arch$ext" ./cmd/bridget
-          done
+          got=$(cd out && find . -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')
+          want="bridget-darwin-amd64 bridget-darwin-arm64 bridget-linux-amd64 bridget-linux-arm64 bridget-windows-amd64.exe bridget-windows-arm64.exe "
+          [[ "$got" == "$want" ]] || { echo "::error::expected '$want', got '$got'"; exit 1; }
+          [[ "$(sha256sum out/bridget-darwin-amd64 | cut -d' ' -f1)" == "$SHA_AMD64" ]] || { echo "::error::bridget-darwin-amd64 differs from the signed one"; exit 1; }
+          [[ "$(sha256sum out/bridget-darwin-arm64 | cut -d' ' -f1)" == "$SHA_ARM64" ]] || { echo "::error::bridget-darwin-arm64 differs from the signed one"; exit 1; }
+          chmod +x out/bridget-*
       - name: Build bridget-verify only on a VERSION bump (write-once verify/v<N>/)
         if: steps.ref.outputs.env == 'dev'
         id: verify

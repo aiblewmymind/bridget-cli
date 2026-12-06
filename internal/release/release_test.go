@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -182,5 +184,116 @@ func TestBridgetHasNoSigstoreDependency(t *testing.T) {
 	}
 	if strings.Contains(string(out), "github.com/sigstore/") {
 		t.Fatal("cmd/bridget must not link sigstore-go")
+	}
+}
+
+// applyWorld serves release 0.2.0 whose platform binary is the shell script prog, and runs the
+// staged binary for real (unix): the verifier stays stubbed.
+func applyWorld(t *testing.T, prog string) *world {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script stand-ins for the binary")
+	}
+	w := newWorld(t, []byte("verifier v2"))
+	w.files["/rel/dev/0.2.0/release.json"] = []byte("{}")
+	w.files["/rel/dev/0.2.0/release.json.sigstore.json"] = []byte("{}")
+	w.files["/rel/dev/0.2.0/bridget-linux-amd64"] = []byte(prog)
+	w.out = "0.2.0"
+	os.MkdirAll(paths.Bin(), 0o755)
+	os.WriteFile(Installed("linux"), []byte("old program"), 0o755)
+	return w
+}
+
+func TestApply_InstallsAndKeepsPrevious(t *testing.T) {
+	w := applyWorld(t, "#!/bin/sh\necho 'bridget 0.2.0 linux/amd64'\n")
+	if err := w.c.Apply(context.Background(), w.ts.URL, w.base(), "0.2.0", "dev", "0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(Installed("linux")); !strings.Contains(string(b), "bridget 0.2.0") {
+		t.Fatal("not installed")
+	}
+	if b, _ := os.ReadFile(Previous("linux")); string(b) != "old program" {
+		t.Fatalf("bridget.prev = %q", b)
+	}
+	if fileExists(staged("linux")) {
+		t.Fatal("staged binary left behind")
+	}
+}
+
+// A binary killed at exec never runs Go code, and one that runs but reports another version
+// isn't the release we verified: neither is installed.
+func TestApply_StagedVersionCheckRefuses(t *testing.T) {
+	cases := map[string]string{
+		"killed at exec": "#!/bin/sh\nkill -9 $$\n",
+		"non-zero exit":  "#!/bin/sh\necho 'bridget 0.2.0 linux/amd64'\nexit 3\n",
+		"wrong version":  "#!/bin/sh\necho 'bridget 0.1.9 linux/amd64'\n",
+		"not bridget":    "#!/bin/sh\necho '0.2.0'\n",
+	}
+	for name, prog := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := applyWorld(t, prog)
+			err := w.c.Apply(context.Background(), w.ts.URL, w.base(), "0.2.0", "dev", "0.1.0")
+			var se *StagedError
+			if !errors.As(err, &se) {
+				t.Fatalf("Apply = %v, want StagedError", err)
+			}
+			if b, _ := os.ReadFile(Installed("linux")); string(b) != "old program" {
+				t.Fatal("installed anyway")
+			}
+			if fileExists(Previous("linux")) || fileExists(staged("linux")) {
+				t.Fatal("left bridget.prev or the staged binary behind")
+			}
+		})
+	}
+}
+
+func TestRestorePrevious(t *testing.T) {
+	t.Setenv("BRIDGET_HOME", t.TempDir())
+	if err := RestorePrevious("linux"); err == nil {
+		t.Fatal("restored with no bridget.prev")
+	}
+	os.MkdirAll(paths.Bin(), 0o755)
+	os.WriteFile(Installed("linux"), []byte("bad"), 0o755)
+	os.WriteFile(Previous("linux"), []byte("good"), 0o755)
+	if err := RestorePrevious("linux"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(Installed("linux")); string(b) != "good" {
+		t.Fatal(string(b))
+	}
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// A7: while one apply holds the lock, another is refused with ErrBusy and touches nothing;
+// after it ends, the lock is free again.
+func TestApply_ConcurrentBlockedByLock(t *testing.T) {
+	w := applyWorld(t, "#!/bin/sh\necho 'bridget 0.2.0 linux/amd64'\n")
+	unlock, err := lockApply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.c.Apply(context.Background(), w.ts.URL, w.base(), "0.2.0", "dev", "0.1.0"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("Apply under a held lock = %v, want ErrBusy", err)
+	}
+	if b, _ := os.ReadFile(Installed("linux")); string(b) != "old program" || len(w.ran) != 0 {
+		t.Fatalf("a blocked apply did work (installed %q, verifier runs %d)", b, len(w.ran))
+	}
+	unlock()
+	if err := w.c.Apply(context.Background(), w.ts.URL, w.base(), "0.2.0", "dev", "0.1.0"); err != nil {
+		t.Fatalf("after the lock is released: %v", err)
+	}
+	if _, err := os.Stat(LockPath()); err != nil || filepath.Dir(LockPath()) != paths.Root() {
+		t.Fatalf("lock file %s: %v", LockPath(), err)
+	}
+}
+
+// A failed signature check is a VerifyError (update_failed reason verify_failed).
+func TestFetch_VerifyFailureIsVerifyError(t *testing.T) {
+	w := applyWorld(t, "#!/bin/sh\necho 'bridget 0.2.0 linux/amd64'\n")
+	w.out = ""
+	var ve *VerifyError
+	if err := w.c.Apply(context.Background(), w.ts.URL, w.base(), "0.2.0", "dev", "0.1.0"); !errors.As(err, &ve) {
+		t.Fatalf("Apply = %v, want VerifyError", err)
 	}
 }

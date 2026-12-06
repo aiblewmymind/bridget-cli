@@ -228,14 +228,8 @@ func Run(ctx context.Context, o Options) (Scan, error) {
 	}
 	sc := Scan{Root: o.Root, Files: map[string]LocalFile{}}
 	sc.CaseInsensitive = probeCase(o.Root)
-	var patterns []gitignore.Pattern
-	if len(o.ServerExcludes) > 0 {
-		var sp []gitignore.Pattern
-		for _, l := range o.ServerExcludes {
-			sp = append(sp, gitignore.ParsePattern(l, nil))
-		}
-		sc.serverExcludes = gitignore.NewMatcher(sp)
-	}
+	ig := newIgnores(o.Root, o.ServerExcludes)
+	sc.serverExcludes = ig.server
 	racy := o.Now.Truncate(time.Second).UnixNano()
 	type pending struct {
 		rel string
@@ -243,23 +237,6 @@ func Run(ctx context.Context, o Options) (Scan, error) {
 	}
 	var stubs []pending
 	var projectDirs []string
-
-	readIgnore := func(absDir string, domain []string) {
-		b, err := os.ReadFile(filepath.Join(absDir, ".gitignore"))
-		if err != nil {
-			return
-		}
-		for _, line := range strings.Split(string(b), "\n") {
-			line = strings.TrimRight(line, "\r")
-			if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			patterns = append(patterns, gitignore.ParsePattern(line, domain))
-		}
-	}
-	readIgnore(o.Root, nil)
-	matcher := func() gitignore.Matcher { return gitignore.NewMatcher(patterns) }
-	m := matcher()
 
 	err := filepath.WalkDir(o.Root, func(abs string, d fs.DirEntry, werr error) error {
 		if err := ctx.Err(); err != nil {
@@ -295,16 +272,15 @@ func Run(ctx context.Context, o Options) (Scan, error) {
 			if alwaysExcludedDir(name) {
 				return filepath.SkipDir
 			}
-			if m.Match(parts, true) || (sc.serverExcludes != nil && sc.serverExcludes.Match(parts, true)) {
+			if ig.match(parts, true) {
 				sc.ignoredDirs = append(sc.ignoredDirs, rel)
 				return filepath.SkipDir
 			}
-			if _, err := os.Lstat(filepath.Join(abs, ".git")); err == nil {
+			if isProjectDir(abs) {
 				projectDirs = append(projectDirs, rel)
 				return filepath.SkipDir
 			}
-			readIgnore(abs, parts)
-			m = matcher()
+			ig.readDir(abs, parts)
 			return nil
 		}
 		if rel == FolderIDFile {
@@ -361,7 +337,7 @@ func Run(ctx context.Context, o Options) (Scan, error) {
 			sc.Files[rel] = placeholderEntry(lf, o.Prev)
 			return nil
 		}
-		if m.Match(parts, false) || (sc.serverExcludes != nil && sc.serverExcludes.Match(parts, false)) {
+		if ig.match(parts, false) {
 			lf.Kind, lf.SkipReason = KindSkip, "ignored"
 			sc.Files[rel] = lf
 			return nil
@@ -395,7 +371,7 @@ func Run(ctx context.Context, o Options) (Scan, error) {
 	if err != nil {
 		return Scan{}, err
 	}
-	sc.matcher = gitignore.NewMatcher(patterns)
+	sc.matcher = gitignore.NewMatcher(ig.patterns)
 	// iCloud stubs become placeholder entries for their original names.
 	for _, st := range stubs {
 		if _, real := sc.Files[st.rel]; real {

@@ -34,7 +34,20 @@ type Config struct {
 	// AntigravitySkillOffered: the Antigravity skill was installed once (by link or by the
 	// first sync that saw ~/.gemini/config); it is never installed again automatically.
 	AntigravitySkillOffered bool `json:"antigravity_skill_offered,omitempty"`
+	// Agent is the user's answer about the background app: "on" (installed), "off" (they said
+	// not now, or this computer can't run it; the server holds agent_off), "" (never asked).
+	Agent string `json:"agent,omitempty"`
+	// AutoUpdate: the user chose automatic updates for the background app (`bridget agent
+	// auto-update on`, or --auto-update at link or agent install). Off (the default), the app
+	// never installs anything itself: it reports update_available and the user's AI asks.
+	AutoUpdate bool `json:"auto_update,omitempty"`
 }
+
+// Agent values.
+const (
+	AgentOn  = "on"
+	AgentOff = "off"
+)
 
 // KeepDays applies the default and the 30-day floor.
 func (c Config) KeepDays() int {

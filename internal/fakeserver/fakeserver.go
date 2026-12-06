@@ -90,6 +90,10 @@ type Server struct {
 	DocTypes         *api.DocumentTypes
 	OmitTextAbove    int // test knob: responses carry text_omitted past this many text bytes (0 → TextBudget)
 	NoSHA256         map[string]bool
+	// QuotaFull: document finalize answers {outcome: refused, reason: quota} (the workspace cap).
+	QuotaFull bool
+	// OldTokens are credentials still accepted besides Token (an earlier link's).
+	OldTokens []string
 
 	blobs   map[string][]byte
 	all     [][]byte
@@ -105,6 +109,17 @@ type Server struct {
 	projects map[string][]api.Project
 	Calls    map[string]int
 	clock    int64
+	// docsChangedAt is context_repos.documents_changed_at: stamped by finalize and delete.
+	docsChangedAt *time.Time
+	health        map[string][]api.HealthBody // folder id -> posted bodies, oldest first
+	events        []string                    // "exchange", "health unlinked <token>", in order
+}
+
+// Events lists exchanges and unlinked health posts (with the credential used), in order.
+func (s *Server) Events() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.events...)
 }
 
 // New starts the fake on a local httptest server.
@@ -116,7 +131,7 @@ func New() *Server {
 		blobs: map[string][]byte{}, docs: map[string]*doc{}, uploads: map[string]*upload{},
 		runs: map[string]*run{}, faults: map[string][]fault{}, mayHave: map[string]int{},
 		claims: map[string]*claim{}, projects: map[string][]api.Project{}, Calls: map[string]int{},
-		NoSHA256: map[string]bool{}, clock: 1764300000,
+		NoSHA256: map[string]bool{}, clock: 1764300000, health: map[string][]api.HealthBody{},
 	}
 	s.commits = []*commit{{id: "", gen: 0, files: map[string]string{}, authors: map[string]string{}, changed: map[string]string{}}}
 	s.ts = httptest.NewServer(http.HandlerFunc(s.serve))
@@ -316,6 +331,7 @@ func (s *Server) setDoc(path string, data []byte, mime string) string {
 	sh := hash.SHA256Bytes(data)
 	d.sha = &sh
 	d.updated = time.Unix(s.tick(), 0)
+	s.stampDocs(d.updated)
 	s.rememberAt(path, data)
 	return fmt.Sprintf("d%d", d.version)
 }
@@ -336,6 +352,16 @@ func (s *Server) DeleteDoc(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.docs, path)
+	s.stampDocs(time.Unix(s.tick(), 0))
+}
+
+func (s *Server) stampDocs(t time.Time) { s.docsChangedAt = &t }
+
+// HealthPosts returns every /v1/health body accepted for folderID, oldest first.
+func (s *Server) HealthPosts(folderID string) []api.HealthBody {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]api.HealthBody(nil), s.health[folderID]...)
 }
 
 func (s *Server) commitByID(id string) *commit {
@@ -413,7 +439,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.Calls[route]++
 	s.mu.Unlock()
 
-	if v := r.Header.Get("X-Bridget-Client"); v == "" || semverLess(v, s.MinClientVersion) {
+	// /v1/health is exempt from the version gate (an outdated helper reports update_available).
+	if v := r.Header.Get("X-Bridget-Client"); route != "health" && (v == "" || semverLess(v, s.MinClientVersion)) {
 		errJSON(w, 426, "update_required", map[string]any{"min_client_version": s.MinClientVersion})
 		return
 	}
@@ -421,7 +448,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, 403, "disabled", nil)
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+s.Token {
+	token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !bearer || !s.tokenOK(token) {
 		errJSON(w, 401, "signed_out", nil)
 		return
 	}
@@ -440,8 +468,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body map[string]json.RawMessage
+	var raw []byte
 	if r.Method == http.MethodPost {
 		b, _ := io.ReadAll(r.Body)
+		raw = b
 		if len(b) > 6291456 && route == "commit" {
 			errJSON(w, 413, "too_large", map[string]any{"limit": 6291456})
 			return
@@ -481,6 +511,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.folderClaim(w, body)
 	case "projects":
 		s.setProjects(w, body)
+	case "changes":
+		s.changes(w, r)
+	case "health":
+		s.healthPost(w, raw, token)
 	case "brief":
 		if s.BriefDelay > 0 {
 			select {
@@ -521,6 +555,9 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", 404)
 		return
 	}
+	s.mu.Lock()
+	s.events = append(s.events, "exchange")
+	s.mu.Unlock()
 	fmt.Fprintf(w, "protocol=https\nhost=%s\nusername=amplifiers\npassword=%s\n\n", s.ExchangeHost, s.Token)
 }
 
@@ -944,6 +981,10 @@ func (s *Server) finalize(w http.ResponseWriter, body map[string]json.RawMessage
 		return
 	}
 	u.used = true
+	if s.QuotaFull {
+		writeJSON(w, 200, api.FinalizeResp{Outcome: "refused", Path: u.path, Reason: "quota"})
+		return
+	}
 	d := s.docs[u.path]
 	if d != nil {
 		cur := fmt.Sprintf("d%d", d.version)
@@ -1029,6 +1070,7 @@ func (s *Server) docDelete(w http.ResponseWriter, body map[string]json.RawMessag
 	}
 	rn.deletes++
 	delete(s.docs, p)
+	s.stampDocs(time.Unix(s.tick(), 0))
 	writeJSON(w, 200, api.DocDeleteResp{Outcome: "deleted"})
 }
 
@@ -1120,3 +1162,153 @@ func (s *Server) setProjects(w http.ResponseWriter, body map[string]json.RawMess
 	}
 	writeJSON(w, 200, api.ProjectsResp{Outcome: "changed"})
 }
+
+// claimHeld answers 409 claim_held unless this computer holds folder id (caller holds s.mu).
+func (s *Server) claimHeld(w http.ResponseWriter, id string) bool {
+	if c := s.claims[id]; c == nil || c.holder != "this" {
+		h := ""
+		if c != nil {
+			h = c.holder
+		}
+		errJSON(w, 409, "claim_held", map[string]any{"holder": h, "stale": false})
+		return true
+	}
+	return false
+}
+
+// changes is GET /v1/changes: { head_version, documents_changed_at } and nothing else.
+func (s *Server) changes(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("folder_id")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimHeld(w, id) {
+		return
+	}
+	resp := api.ChangesResp{}
+	if h := s.head(); h.id != "" {
+		resp.HeadVersion = sp(h.id)
+	}
+	if s.docsChangedAt != nil {
+		resp.DocumentsChangedAt = sp(s.docsChangedAt.UTC().Format(time.RFC3339))
+	}
+	writeJSON(w, 200, resp)
+}
+
+// healthPost is POST /v1/health: a strict body with exactly one of unlinked, agent: "off" or
+// conditions, the server's size limits, and the holder check. Exempt from the Pro gate.
+func (s *Server) tokenOK(t string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t == s.Token && t != "" {
+		return true
+	}
+	for _, o := range s.OldTokens {
+		if t == o && t != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) healthPost(w http.ResponseWriter, raw []byte, token string) {
+	var in struct {
+		FolderID   string          `json:"folder_id"`
+		Unlinked   *bool           `json:"unlinked"`
+		Agent      *string         `json:"agent"`
+		Conditions *api.Conditions `json:"conditions"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil || in.FolderID == "" {
+		errJSON(w, 400, "bad_request", nil)
+		return
+	}
+	n := 0
+	for _, set := range []bool{in.Unlinked != nil, in.Agent != nil, in.Conditions != nil} {
+		if set {
+			n++
+		}
+	}
+	if n != 1 || (in.Unlinked != nil && !*in.Unlinked) || (in.Agent != nil && *in.Agent != "off") || !conditionsValid(in.Conditions) {
+		errJSON(w, 400, "bad_request", nil)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimHeld(w, in.FolderID) {
+		return
+	}
+	h := api.HealthBody{Unlinked: in.Unlinked != nil, AgentOff: in.Agent != nil, Conditions: in.Conditions}
+	s.health[in.FolderID] = append(s.health[in.FolderID], h)
+	if h.Unlinked {
+		s.events = append(s.events, "health unlinked "+token)
+	}
+	status := "ok"
+	switch {
+	case h.Unlinked:
+		status = "unlinked"
+	case h.AgentOff:
+		status = "agent_off"
+	}
+	writeJSON(w, 200, map[string]any{"status": status})
+}
+
+func conditionsValid(c *api.Conditions) bool {
+	if c == nil {
+		return true
+	}
+	if b, _ := json.Marshal(c); len(b) > 12000 {
+		return false
+	}
+	paths := func(ps []string, max int) bool {
+		if len(ps) > max {
+			return false
+		}
+		for _, p := range ps {
+			if utf8.RuneCountInString(p) > 1024 {
+				return false
+			}
+		}
+		return true
+	}
+	for _, h := range []*api.HeldList{c.DeletesHeld, c.DocumentsHeld, c.RemovalsHeld} {
+		if h != nil {
+			if _, err := time.Parse(time.RFC3339, h.Until); err != nil || !paths(h.Paths, 20) || h.Total < 0 {
+				return false
+			}
+		}
+	}
+	if c.IcloudSkipped != nil && !paths(c.IcloudSkipped.Paths, 20) {
+		return false
+	}
+	if c.PermissionNeeded != nil && !paths(c.PermissionNeeded.Folders, 5) {
+		return false
+	}
+	if c.SyncPaused != nil && c.SyncPaused.Reason != "recovery" {
+		return false
+	}
+	if c.FolderMissing != nil {
+		switch c.FolderMissing.Reason {
+		case "missing", "unreadable", "emptied", "mismatch", "offline":
+		default:
+			return false
+		}
+	}
+	if u := c.UpdateFailed; u != nil {
+		switch u.ReasonCode {
+		case api.UpdateFailedCrashed, api.UpdateFailedVerify, api.UpdateFailedInstall, api.UpdateFailedNoRelease:
+		default:
+			return false
+		}
+		if u.Version == "" || utf8.RuneCountInString(u.Reason) > 200 {
+			return false
+		}
+	}
+	if u := c.UpdateAvailable; u != nil && !strictSemver.MatchString(u.Version) {
+		return false
+	}
+	return true
+}
+
+// strictSemver is the server's update_available.version check.
+var strictSemver = regexp.MustCompile(`^\d+\.\d+\.\d+$`)

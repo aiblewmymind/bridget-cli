@@ -92,3 +92,93 @@ func TestNoWriteMergedAndRefusedPath(t *testing.T) {
 		t.Fatalf("%+v", r.Results[1])
 	}
 }
+
+func TestChangesAndHealth(t *testing.T) {
+	s := New()
+	defer s.Close()
+	c := client(s)
+	ctx := context.Background()
+	const fid = "folderidfolderidfolderid0001"
+	if _, err := c.Changes(ctx, fid); err == nil {
+		t.Fatal("non-holder must get claim_held")
+	} else if _, _, _, ok := api.IsClaimHeld(err); !ok {
+		t.Fatal(err)
+	}
+	if _, err := c.FolderClaim(ctx, fid, false); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Changes(ctx, fid)
+	if err != nil || r.HeadVersion != nil || r.DocumentsChangedAt != nil {
+		t.Fatalf("%+v %v", r, err)
+	}
+	s.SetFile("a.md", "x", "AI")
+	s.SetDoc("d.pdf", []byte("%PDF"), "application/pdf")
+	r, _ = c.Changes(ctx, fid)
+	if r.HeadVersion == nil || *r.HeadVersion != s.HeadID() || r.DocumentsChangedAt == nil {
+		t.Fatalf("%+v", r)
+	}
+	if err := c.Health(ctx, fid, api.HealthBody{Conditions: &api.Conditions{StorageFull: &api.Empty{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Health(ctx, fid, api.HealthBody{AgentOff: true}); err != nil {
+		t.Fatal(err)
+	}
+	hs := s.HealthPosts(fid)
+	if len(hs) != 2 || hs[0].Conditions == nil || hs[0].Conditions.StorageFull == nil || !hs[1].AgentOff {
+		t.Fatalf("%+v", hs)
+	}
+	s.Pro = false // health is exempt from the Pro gate
+	if err := c.Health(ctx, fid, api.HealthBody{}); err != nil {
+		t.Fatal(err)
+	}
+	var many []string
+	for i := 0; i < 21; i++ {
+		many = append(many, "p.md")
+	}
+	err = c.Health(ctx, fid, api.HealthBody{Conditions: &api.Conditions{IcloudSkipped: &api.SkippedList{Paths: many, Total: 21}}})
+	if e, ok := err.(*api.Error); !ok || e.Status != 400 {
+		t.Fatalf("21 paths: %v", err)
+	}
+	s.HoldClaim(fid, "Other", false)
+	if err := c.Health(ctx, fid, api.HealthBody{}); err == nil {
+		t.Fatal("non-holder health must be refused")
+	}
+}
+
+// The update conditions in Task 13's shape: update_available{version strict semver, required}
+// and update_failed{version, reason_code enum, reason?}; /v1/health is exempt from the
+// version gate.
+func TestHealthUpdateConditions(t *testing.T) {
+	s := New()
+	defer s.Close()
+	c := client(s)
+	ctx := context.Background()
+	const fid = "folderidfolderidfolderid0002"
+	if _, err := c.FolderClaim(ctx, fid, false); err != nil {
+		t.Fatal(err)
+	}
+	ok := &api.Conditions{
+		UpdateAvailable: &api.UpdateAvailable{Version: "1.2.3", Required: true},
+		UpdateFailed:    &api.UpdateFailed{Version: "1.2.3", ReasonCode: api.UpdateFailedCrashed},
+	}
+	s.MinClientVersion = "999.0.0" // this client is outdated
+	if err := c.Health(ctx, fid, api.HealthBody{Conditions: ok}); err != nil {
+		t.Fatalf("outdated client's health: %v", err)
+	}
+	if _, err := c.Changes(ctx, fid); err == nil {
+		t.Fatal("outdated client's change check must get 426")
+	} else if _, is := api.IsUpdateRequired(err); !is {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]*api.Conditions{
+		"v-prefixed version": {UpdateAvailable: &api.UpdateAvailable{Version: "v1.2.3"}},
+		"prerelease":         {UpdateAvailable: &api.UpdateAvailable{Version: "1.2.3-rc1"}},
+		"unknown code":       {UpdateFailed: &api.UpdateFailed{Version: "1.2.3", ReasonCode: "other"}},
+		"no code":            {UpdateFailed: &api.UpdateFailed{Version: "1.2.3", Reason: "x"}},
+	} {
+		err := c.Health(ctx, fid, api.HealthBody{Conditions: bad})
+		if e, isE := err.(*api.Error); !isE || e.Status != 400 {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}

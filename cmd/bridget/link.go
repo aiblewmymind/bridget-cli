@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -20,6 +21,7 @@ import (
 	"github.com/aiblewmymind/bridget-cli/internal/install"
 	"github.com/aiblewmymind/bridget-cli/internal/paths"
 	"github.com/aiblewmymind/bridget-cli/internal/scan"
+	"github.com/aiblewmymind/bridget-cli/internal/service"
 	bsync "github.com/aiblewmymind/bridget-cli/internal/sync"
 	"github.com/spf13/cobra"
 )
@@ -28,7 +30,7 @@ const hookQuestion = "Ask the user: \"Start every session of your AIs that work 
 
 func newLinkCmd() *cobra.Command {
 	var server, as, releases string
-	var takeover, noHook, yesHook, hookOnly bool
+	var takeover, noHook, yesHook, hookOnly, agent, noAgent, autoUpdate bool
 	cmd := &cobra.Command{
 		Use:   "link <code> <folder>",
 		Short: "Make a folder on this computer your shared context",
@@ -46,7 +48,11 @@ func newLinkCmd() *cobra.Command {
 				}
 				return installHooks(w)
 			}
-			return runLink(cmd.Context(), w, args[0], args[1], linkOpts{server, as, releases, takeover, noHook, yesHook})
+			if agent && noAgent {
+				return exitWith(1, "Pass --agent or --no-agent, not both.")
+			}
+			return runLink(cmd.Context(), w, args[0], args[1], linkOpts{server: server, as: as, releases: releases,
+				takeover: takeover, noHook: noHook, yesHook: yesHook, agent: agent, noAgent: noAgent, autoUpdate: autoUpdate, in: cmd.InOrStdin()})
 		},
 	}
 	cmd.Flags().StringVar(&server, "server", "", "your Amplifiers server, e.g. https://mcp.getamplifiers.com")
@@ -56,12 +62,19 @@ func newLinkCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&noHook, "no-hook", false, "don't ask about the session-start hook")
 	cmd.Flags().BoolVar(&yesHook, "yes-hook", false, "install the session-start hook (the user said yes)")
 	cmd.Flags().BoolVar(&hookOnly, "hook-only", false, "only install the session-start hook")
+	cmd.Flags().BoolVar(&agent, "agent", false, "start the background app (the user said yes)")
+	cmd.Flags().BoolVar(&noAgent, "no-agent", false, "don't start the background app (the user said not now)")
+	cmd.Flags().BoolVar(&autoUpdate, "auto-update", false, "let the background app install updates itself (the user chose automatic updates)")
 	return cmd
 }
 
 type linkOpts struct {
 	server, as, releases      string
 	takeover, noHook, yesHook bool
+	agent, noAgent            bool      // the user's answer about the background app, if given
+	autoUpdate                bool      // the user chose automatic updates
+	in                        io.Reader // for the [y/N] question at a terminal
+	keepAgent                 bool      // a same-folder relink with the app on: no answer keeps it on
 }
 
 func randomID() string {
@@ -92,9 +105,11 @@ func runLink(ctx context.Context, w io.Writer, code, folder string, o linkOpts) 
 	if err != nil {
 		return err
 	}
-	if cfg, err := config.Load(); err == nil {
-		if !canon.Same(cfg.Folder, dir) {
-			return exitWith(1, fmt.Sprintf("This computer already shares %s. Run `bridget unlink` first.", cfg.Folder))
+	old, err := config.Load()
+	relink := err == nil
+	if relink {
+		if !canon.Same(old.Folder, dir) {
+			return exitWith(1, fmt.Sprintf("This computer already shares %s. Run `bridget unlink` first.", old.Folder))
 		}
 	} else if !errors.Is(err, config.ErrNotLinked) {
 		return err
@@ -103,7 +118,8 @@ func runLink(ctx context.Context, w io.Writer, code, folder string, o linkOpts) 
 	if len(host) > 64 {
 		host = host[:64]
 	}
-	// The exchange comes first: a bad code leaves nothing behind.
+	// The exchange comes first: a bad code leaves nothing behind, not even the old link's
+	// release.
 	body, err := api.Exchange(ctx, nil, o.server, code, host)
 	if err != nil {
 		return exitWith(1, err.Error())
@@ -111,6 +127,15 @@ func runLink(ctx context.Context, w io.Writer, code, folder string, o linkOpts) 
 	ctxHost, token, err := creds.ParseExchange(body)
 	if err != nil {
 		return exitWith(1, err.Error())
+	}
+	keepAgent := false
+	if relink {
+		// After a successful exchange (which doesn't revoke the old pass) and before the new
+		// credential replaces the old one, which the release must use. A running background
+		// app is stopped first, so a pass it has in flight can't post after the release and
+		// undo it; linkAgent starts it again unless the user now says no.
+		keepAgent = stopAgentForRelink(w) || old.Agent == config.AgentOn
+		releaseOldClaim(ctx, old)
 	}
 	if err := creds.Save(ctxHost, token); err != nil {
 		return err
@@ -128,7 +153,9 @@ func runLink(ctx context.Context, w io.Writer, code, folder string, o linkOpts) 
 	if label == "" {
 		label = "Folder"
 	}
-	cfg := config.Config{Server: strings.TrimRight(o.server, "/"), ContextHost: ctxHost, Folder: dir, FolderID: id, Label: label, Releases: o.releases, Env: envOf(o.releases)}
+	cfg := config.Config{Server: strings.TrimRight(o.server, "/"), ContextHost: ctxHost, Folder: dir, FolderID: id, Label: label, Releases: o.releases, Env: envOf(o.releases),
+		// A same-folder relink keeps the user's automatic-updates choice.
+		AutoUpdate: o.autoUpdate || (relink && old.AutoUpdate)}
 	if err := config.Save(cfg); err != nil {
 		return err
 	}
@@ -174,6 +201,8 @@ func runLink(ctx context.Context, w io.Writer, code, folder string, o linkOpts) 
 	default:
 		fmt.Fprintln(w, bsync.Message(rep, perr))
 	}
+	o.keepAgent = keepAgent
+	linkAgent(ctx, w, cfg, o)
 	if !o.yesHook && !o.noHook {
 		fmt.Fprintln(w, hookQuestion)
 	}
@@ -181,6 +210,91 @@ func runLink(ctx context.Context, w io.Writer, code, folder string, o linkOpts) 
 		return exitWith(code2, "")
 	}
 	return nil
+}
+
+// linkAgent settles the background app after the first pass (D2: never without a yes). --agent
+// installs it; --no-agent, a No at the [y/N] question, or a computer that can't run it records
+// agent_off; with no answer and no terminal it prints agentQuestion for the AI to ask.
+func linkAgent(ctx context.Context, w io.Writer, cfg config.Config, o linkOpts) {
+	ok, reason := service.Supported()
+	if !ok {
+		recordAgentOff(ctx, cfg)
+		fmt.Fprintln(w, unsupportedLine(reason))
+		return
+	}
+	yes, no := o.agent, o.noAgent
+	if !yes && !no && o.keepAgent {
+		yes = true // the user already said yes for this folder; a relink doesn't ask again
+	}
+	if !yes && !no {
+		if o.in == nil || !isTerminal(o.in) {
+			fmt.Fprintln(w, agentQuestion())
+			return
+		}
+		fmt.Fprint(w, agentPrompt)
+		line, _ := bufio.NewReader(o.in).ReadString('\n')
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+			yes = true
+		default:
+			no = true
+		}
+	}
+	if no {
+		// A registration already here (an earlier yes) is removed, so "off" is true.
+		if installed, _, err := service.Status(); err == nil && installed {
+			if err := service.Uninstall(); err != nil {
+				fmt.Fprintf(w, "Couldn't remove the background app: %v\n", err)
+			}
+		}
+		recordAgentOff(ctx, cfg)
+		fmt.Fprintln(w, "The background app stays off. To turn it on later, run `bridget agent install`.")
+		return
+	}
+	if err := installAgent(ctx, w, cfg); err != nil {
+		var e *exitErr
+		if errors.As(err, &e) && e.msg != "" {
+			fmt.Fprintln(w, e.msg)
+		} else {
+			fmt.Fprintln(w, err.Error())
+		}
+	}
+}
+
+// stopAgentForRelink removes a background app registered for the old link, before the release,
+// and reports whether there was one. Best effort: a failed removal is said and the relink goes
+// on.
+func stopAgentForRelink(w io.Writer) bool {
+	if ok, _ := service.Supported(); !ok {
+		return false
+	}
+	installed, _, err := service.Status()
+	if err != nil || !installed {
+		return false
+	}
+	if err := service.Uninstall(); err != nil {
+		fmt.Fprintf(w, "Couldn't stop the background app before relinking: %v\n", err)
+	}
+	return true
+}
+
+// releaseOldClaim: relinking the same folder without `bridget unlink` first tells the server,
+// with the old credential, that the old link is gone ({unlinked: true}), so its claim counts
+// as free and the new link's pass isn't refused as claim_held. runLink calls it
+// after a successful exchange and before the new credential is saved, so a bad code
+// releases nothing. Best effort, within healthTimeout; with no old credential there is
+// nothing to release.
+func releaseOldClaim(ctx context.Context, cfg config.Config) {
+	if cfg.Server == "" || cfg.FolderID == "" {
+		return
+	}
+	tok, err := creds.Load(cfg.ContextHost)
+	if err != nil {
+		return
+	}
+	hctx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+	_ = api.New(cfg.Server, tok, cfg.Label, nil).Health(hctx, cfg.FolderID, api.HealthBody{Unlinked: true})
 }
 
 func pluralOf(n int) string {

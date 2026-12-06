@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.aiblewmymind.bridget</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/home/ana &amp; co/.amplifiers/bin/bridget</string>
+		<string>agent</string>
+		<string>run</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/home/ana &amp; co/.amplifiers/logs/agent-output.log</string>
+	<key>StandardErrorPath</key>
+	<string>/home/ana &amp; co/.amplifiers/logs/agent-output.log</string>
+</dict>
+</plist>

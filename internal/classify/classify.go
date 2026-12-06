@@ -19,6 +19,13 @@ type Input struct {
 	AcceptLocal  bool
 	AllowDeletes bool
 	OS           string
+	// Frozen: paths a background pass holds. They produce no action and are listed
+	// in Plan.Frozen as bg_held. to_local holds are passed only while the local file is
+	// unchanged, so an edit re-adds the file through the normal rules.
+	Frozen map[string]bool
+	// ExpiredLocal: expired to_local holds. Their local deletes don't count toward
+	// local_mass_delete.
+	ExpiredLocal map[string]bool
 }
 
 type TextUpload struct {
@@ -104,6 +111,7 @@ type Plan struct {
 	Recovery          bool
 	HeadVersion       string
 	HeadGeneration    int64
+	Truncated         bool // the server head is truncated: the guard asks for any server delete
 }
 
 // Empty reports whether the plan moves nothing.
@@ -127,7 +135,7 @@ type ctx struct {
 
 // Build makes the plan.
 func Build(in Input) Plan {
-	p := Plan{HeadGeneration: in.Server.Head.Generation}
+	p := Plan{HeadGeneration: in.Server.Head.Generation, Truncated: in.Server.Head.Truncated}
 	c := &ctx{in: in, plan: &p, st: map[string]api.FileEntry{}, sd: map[string]api.DocEntry{}, owned: map[string]bool{}, held: map[string]bool{}, lowerSrv: map[string][]string{}, lowerLoc: map[string]string{}}
 	if in.Server.Head.Version != nil {
 		c.head = *in.Server.Head.Version
@@ -194,12 +202,24 @@ func Build(in Input) Plan {
 	switch {
 	case !in.AllowDeletes && (p.ServerDeleteCount > limit || (in.Server.Head.Truncated && p.ServerDeleteCount > 0)):
 		p.NeedsConfirm = &Confirm{Reason: "mass_delete", Deletes: p.ServerDeleteCount, Limit: limit}
-	case !in.AllowDeletes && len(p.LocalDeletes) > limit:
-		p.NeedsConfirm = &Confirm{Reason: "local_mass_delete", Deletes: len(p.LocalDeletes), Limit: limit}
+	case !in.AllowDeletes && CountLocalDeletes(p.LocalDeletes, in.ExpiredLocal) > limit:
+		p.NeedsConfirm = &Confirm{Reason: "local_mass_delete", Deletes: CountLocalDeletes(p.LocalDeletes, in.ExpiredLocal), Limit: limit}
 	case len(p.Held) > 0 && !in.AcceptLocal:
 		p.NeedsConfirm = &Confirm{Reason: "recovery", Held: len(p.Held)}
 	}
 	return p
+}
+
+// CountLocalDeletes is the local deletes the local_mass_delete guard counts: all but expired
+// to_local holds.
+func CountLocalDeletes(dels []string, expired map[string]bool) int {
+	n := 0
+	for _, d := range dels {
+		if !expired[d] {
+			n++
+		}
+	}
+	return n
 }
 
 func localHash(lf scan.LocalFile) string {
@@ -302,6 +322,11 @@ func (c *ctx) one(path string) {
 		if hasST || hasSD {
 			p.NotDownloaded = append(p.NotDownloaded, Skipped{path, "in_project"})
 		}
+		return
+	}
+	// Background holds: no action at all while held.
+	if in.Frozen[path] {
+		p.Frozen = append(p.Frozen, Skipped{path, "bg_held"})
 		return
 	}
 	// 6. A path held as both a server text file and a server document: document skipped.
@@ -522,6 +547,9 @@ func serverIDHash(pe state.Entry, st api.FileEntry, sd api.DocEntry) string {
 	}
 	return st.BlobOID
 }
+
+// LocalChanged reports whether the local file differs from the bytes last synced.
+func LocalChanged(pe state.Entry, lf scan.LocalFile) bool { return localChanged(pe, lf) }
 
 func localChanged(pe state.Entry, lf scan.LocalFile) bool {
 	if lf.Kind == scan.KindDoc {

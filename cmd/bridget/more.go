@@ -17,6 +17,7 @@ import (
 	"github.com/aiblewmymind/bridget-cli/internal/lock"
 	"github.com/aiblewmymind/bridget-cli/internal/paths"
 	"github.com/aiblewmymind/bridget-cli/internal/scan"
+	"github.com/aiblewmymind/bridget-cli/internal/service"
 	"github.com/aiblewmymind/bridget-cli/internal/state"
 	bsync "github.com/aiblewmymind/bridget-cli/internal/sync"
 	"github.com/aiblewmymind/bridget-cli/internal/trash"
@@ -37,6 +38,13 @@ func newUnlinkCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Order matters: stop the background app first, so a pass it has in flight can't
+			// post after the release and undo it; then tell the server (it needs
+			// the credential, still in place); then remove what link added. Both best effort.
+			if err := service.Uninstall(); err != nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "Couldn't remove the background app: %v\n", err)
+			}
+			_ = postHealth(cmd.Context(), cfg, api.HealthBody{Unlinked: true}, "unlinked")
 			// Nothing inside the linked folder is touched.
 			_ = os.Remove(paths.FolderState(cfg.FolderID))
 			_ = creds.Remove(cfg.ContextHost)

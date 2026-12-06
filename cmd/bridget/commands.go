@@ -10,7 +10,7 @@ import (
 
 // addCommands registers the commands.
 func addCommands(root *cobra.Command) {
-	root.AddCommand(newSyncCmd(), newStatusCmd(), newLinkCmd(), newUnlinkCmd(), newBriefCmd(), newClaimCmd(), newRestoreCmd(), newUpdateCmd(), newHookCmd(), newSkillCmd())
+	root.AddCommand(newSyncCmd(), newStatusCmd(), newLinkCmd(), newUnlinkCmd(), newBriefCmd(), newClaimCmd(), newRestoreCmd(), newUpdateCmd(), newHookCmd(), newSkillCmd(), newAgentCmd())
 }
 
 // updateCheckFor returns the daily update check for sync (set in update.go).

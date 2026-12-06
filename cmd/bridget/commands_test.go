@@ -294,3 +294,45 @@ func httptestRelease(t *testing.T, latest string) string {
 	t.Cleanup(ts.Close)
 	return ts.URL
 }
+
+// Relinking the same folder without unlink first posts {unlinked: true} with
+// the OLD credential, after a successful exchange and before the new credential is saved, so
+// the server frees the old claim.
+func TestLink_SameFolderRelinkReleasesOldClaimFirst(t *testing.T) {
+	c := newCLI(t)
+	if out, code := c.link("--no-agent"); code != 0 {
+		t.Fatalf("link: %d %s", code, out)
+	}
+	c.srv.OldTokens = []string{c.srv.Token}
+	c.srv.Token = "new-token"
+	before := len(c.srv.Events())
+	if out, code := c.link("--no-agent"); code != 0 {
+		t.Fatalf("relink: %d %s", code, out)
+	}
+	got := c.srv.Events()[before:]
+	if len(got) < 2 || got[0] != "exchange" || got[1] != "health unlinked test-token" {
+		t.Fatalf("events %v, want the exchange, then the old credential's unlinked post", got)
+	}
+	if tok, _ := creds.Load(c.srv.ExchangeHost); tok != "new-token" {
+		t.Fatalf("credential %q", tok)
+	}
+}
+
+// Best effort: an old credential the server refuses doesn't stop the relink, and a first link
+// (no config) posts nothing.
+func TestLink_RelinkReleaseIsBestEffort(t *testing.T) {
+	c := newCLI(t)
+	if _, code := c.link("--no-agent"); code != 0 {
+		t.Fatal("link")
+	}
+	if got := c.srv.Events(); len(got) != 1 || got[0] != "exchange" {
+		t.Fatalf("first link events %v", got)
+	}
+	c.srv.Token = "new-token" // the old credential is now refused (401)
+	if out, code := c.link("--no-agent"); code != 0 {
+		t.Fatalf("relink: %d %s", code, out)
+	}
+	if got := c.srv.Events(); len(got) != 2 || got[1] != "exchange" {
+		t.Fatalf("events %v", got)
+	}
+}

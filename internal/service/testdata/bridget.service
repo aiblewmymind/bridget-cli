@@ -1,0 +1,15 @@
+[Unit]
+Description=Bridget background sync
+
+[Service]
+Type=simple
+ExecStart="/home/ana/my \"apps\"/100%%/bridget" agent run
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=append:/home/ana/.amplifiers/logs/agent-output.log
+StandardError=append:/home/ana/.amplifiers/logs/agent-output.log
+
+[Install]
+WantedBy=default.target

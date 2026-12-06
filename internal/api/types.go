@@ -1,6 +1,11 @@
 package api
 
-import "time"
+import (
+	"encoding/json"
+	"errors"
+	"sort"
+	"time"
+)
 
 // Limits from GET /v1/state.
 type Limits struct {
@@ -187,4 +192,186 @@ type ProjectsResp struct {
 
 type briefResp struct {
 	Text string `json:"text"`
+}
+
+// ---------- background app: GET /v1/changes, POST /v1/health ----------
+
+// ChangesResp is GET /v1/changes: the head commit and the documents stamp, nothing else.
+type ChangesResp struct {
+	HeadVersion        *string `json:"head_version"`
+	DocumentsChangedAt *string `json:"documents_changed_at"`
+}
+
+// HeldList is deletes_held / documents_held / removals_held: at most 20 paths, the total, and
+// the earliest hold's expiry (RFC 3339).
+type HeldList struct {
+	Paths []string `json:"paths"`
+	Total int      `json:"total"`
+	Until string   `json:"until"`
+}
+
+// SkippedList is icloud_skipped: at most 20 paths and the total.
+type SkippedList struct {
+	Paths []string `json:"paths"`
+	Total int      `json:"total"`
+}
+
+type Reason struct {
+	Reason string `json:"reason"`
+}
+
+type Folders struct {
+	Folders []string `json:"folders"`
+}
+
+// UpdateFailed is update_failed: an update that was found and not installed. ReasonCode is one
+// of the UpdateFailed* codes (the server's copy keys on it); Reason is free text for logs only.
+type UpdateFailed struct {
+	Version    string `json:"version"`
+	ReasonCode string `json:"reason_code"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// update_failed reason codes (the server's enum).
+const (
+	UpdateFailedCrashed   = "crashed_after_update"
+	UpdateFailedVerify    = "verify_failed"
+	UpdateFailedInstall   = "install_failed"
+	UpdateFailedNoRelease = "no_release"
+)
+
+// UpdateAvailable is update_available: a newer Bridget (Version, strict semver) exists.
+// Required is true when the server refuses this client (426), so syncing has stopped.
+type UpdateAvailable struct {
+	Version  string `json:"version"`
+	Required bool   `json:"required"`
+}
+
+// Empty marshals as {} (storage_full).
+type Empty struct{}
+
+// Conditions is the health report's conditions object. A nil field is not sent; an empty
+// object means ok.
+type Conditions struct {
+	DeletesHeld      *HeldList     `json:"deletes_held,omitempty"`
+	DocumentsHeld    *HeldList     `json:"documents_held,omitempty"`
+	RemovalsHeld     *HeldList     `json:"removals_held,omitempty"`
+	SyncPaused       *Reason       `json:"sync_paused,omitempty"`       // recovery
+	FolderMissing    *Reason       `json:"folder_missing,omitempty"`    // missing | unreadable | emptied | mismatch | offline
+	PermissionNeeded *Folders      `json:"permission_needed,omitempty"` // at most 5 folders
+	StorageFull      *Empty        `json:"storage_full,omitempty"`
+	UpdateFailed     *UpdateFailed `json:"update_failed,omitempty"`
+	IcloudSkipped    *SkippedList  `json:"icloud_skipped,omitempty"`
+	// UpdateAvailable is append-only like every condition: /v1/health is exempt from the
+	// version gate, so a released helper's body must stay acceptable.
+	UpdateAvailable *UpdateAvailable `json:"update_available,omitempty"`
+}
+
+func (h HeldList) MarshalJSON() ([]byte, error) {
+	type plain HeldList
+	if h.Paths == nil {
+		h.Paths = []string{}
+	}
+	return json.Marshal(plain(h))
+}
+
+func (s SkippedList) MarshalJSON() ([]byte, error) {
+	type plain SkippedList
+	if s.Paths == nil {
+		s.Paths = []string{}
+	}
+	return json.Marshal(plain(s))
+}
+
+func (f Folders) MarshalJSON() ([]byte, error) {
+	type plain Folders
+	if f.Folders == nil {
+		f.Folders = []string{}
+	}
+	return json.Marshal(plain(f))
+}
+
+// HealthBody is one POST /v1/health: exactly one of Unlinked, AgentOff or Conditions (nil
+// Conditions with neither flag sends an empty object: ok).
+type HealthBody struct {
+	Unlinked   bool
+	AgentOff   bool
+	Conditions *Conditions
+}
+
+// ErrHealthBody: a body with more than one kind set (never sent).
+var ErrHealthBody = errors.New("health: exactly one of unlinked, agent off or conditions")
+
+const (
+	maxConditionPaths = 20
+	maxPathChars      = 1024
+	maxFolders        = 5
+)
+
+// TrimConditions fits a conditions object to the server's limits (Global Constraints "Health
+// detail size"): at most 20 paths per list (5 folders), no path over 1024 characters, then the
+// longest paths dropped first until the JSON is at most maxBytes. Totals are kept.
+func TrimConditions(c *Conditions, maxBytes int) {
+	if c == nil {
+		return
+	}
+	var lists []*[]string
+	for _, h := range []*HeldList{c.DeletesHeld, c.DocumentsHeld, c.RemovalsHeld} {
+		if h != nil {
+			lists = append(lists, &h.Paths)
+		}
+	}
+	if c.IcloudSkipped != nil {
+		lists = append(lists, &c.IcloudSkipped.Paths)
+	}
+	for _, l := range lists {
+		*l = capPaths(*l, maxConditionPaths)
+	}
+	if c.PermissionNeeded != nil {
+		c.PermissionNeeded.Folders = capPaths(c.PermissionNeeded.Folders, maxFolders)
+	}
+	size := func() int { b, _ := json.Marshal(c); return len(b) }
+	for size() > maxBytes {
+		var li, pi, best = -1, -1, -1
+		for i, l := range lists {
+			for j, p := range *l {
+				if len(p) > best {
+					li, pi, best = i, j, len(p)
+				}
+			}
+		}
+		if li < 0 {
+			return
+		}
+		l := lists[li]
+		*l = append((*l)[:pi:pi], (*l)[pi+1:]...)
+	}
+}
+
+// capPaths drops over-long paths and keeps the first n in sorted order.
+func capPaths(ps []string, n int) []string {
+	out := make([]string, 0, len(ps))
+	for _, p := range ps {
+		if utf16Len(p) <= maxPathChars {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	if len(out) > n {
+		out = out[:n]
+	}
+	return out
+}
+
+// utf16Len is the length the server's schema measures (JavaScript string length).
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }

@@ -43,6 +43,9 @@ type Options struct {
 	// Between runs after classify, before execute (tests: an edit mid-pass).
 	Between     func()
 	MinInterval time.Duration
+	// Background: the background app's pass. It never stops for a delete-guard
+	// confirm: risky deletes are held and everything else runs. It reports Report.Conditions.
+	Background bool
 }
 
 type ClaimInfo struct {
@@ -68,6 +71,9 @@ type Report struct {
 	TrashWarning    string
 	UpdateAvailable string
 	NotSynced       []classify.Skipped
+	// Conditions is a background pass's health report; nil for foreground passes
+	// and for passes that stopped before deciding anything (signed out, claim held, offline).
+	Conditions *api.Conditions
 }
 
 // ErrNotLinked means this computer has no linked folder (exit 8).
@@ -98,19 +104,31 @@ func Pass(ctx context.Context, o Options) (Report, error) {
 	// The folder must still be the one this computer linked (review M12): an empty folder
 	// recreated at the path, or an unmounted drive's mount point, would plan "everything
 	// deleted".
+	folderMissing := func(reason string, err error) (Report, error) {
+		if o.Background {
+			rep.Conditions = &api.Conditions{FolderMissing: &api.Reason{Reason: reason}}
+		}
+		return rep, err
+	}
+	if o.Background {
+		// A missing or unreadable root is never "the user deleted everything".
+		if why := rootProblem(o.Config.Folder); why != "" {
+			return folderMissing(why, ErrFolderMismatch)
+		}
+	}
 	idPath := filepath.Join(o.Config.Folder, scan.FolderIDFile)
 	attr := o.Attr
 	if attr == nil {
 		attr = scan.DefaultAttr{}
 	}
 	if fi, lerr := os.Lstat(idPath); lerr == nil && attr.IsPlaceholder(idPath, fi) {
-		return rep, ErrFolderIDOffline // never opened: reading would download it (review M-e)
+		return folderMissing("offline", ErrFolderIDOffline) // never opened: reading would download it (review M-e)
 	}
 	if _, serr := os.Lstat(filepath.Join(o.Config.Folder, "."+scan.FolderIDFile+".icloud")); serr == nil {
-		return rep, ErrFolderIDOffline
+		return folderMissing("offline", ErrFolderIDOffline)
 	}
 	if id, rerr := os.ReadFile(idPath); rerr != nil || strings.TrimSpace(string(id)) != o.Config.FolderID {
-		return rep, ErrFolderMismatch
+		return folderMissing("mismatch", ErrFolderMismatch)
 	}
 	rep, err = passLocked(ctx, o, false)
 	if errors.Is(err, exec.ErrPassExpired) {
@@ -189,7 +207,45 @@ func passLocked(ctx context.Context, o Options, retried bool) (Report, error) {
 		return rep, err
 	}
 	rep.Projects = sc.Projects
-	plan := classify.Build(classify.Input{Prev: st, Local: sc, Server: sr, AcceptLocal: o.AcceptLocal, AllowDeletes: o.AllowDeletes, OS: runtime.GOOS})
+	now := o.now()
+	in := classify.Input{Prev: st, Local: sc, Server: sr, AcceptLocal: o.AcceptLocal, AllowDeletes: o.AllowDeletes, OS: runtime.GOOS}
+	var released map[string]state.Hold
+	if o.Background {
+		if emptied(sc, st) {
+			// Emptied or unmounted under us: report and change nothing (Review Focus 1).
+			rep.Conditions = &api.Conditions{FolderMissing: &api.Reason{Reason: "emptied"}}
+			return rep, nil
+		}
+		expireHolds(&st, sr, scanLocal(sc, &st), now)
+		released = releaseBudgetHolds(&st, sr.DeleteGuard.Limit, now)
+		in.Prev = st
+		in.Frozen = map[string]bool{}
+		for _, h := range st.BgHolds {
+			in.Frozen[h.Path] = true
+		}
+		in.ExpiredLocal = setOf(st.BgExpired)
+	}
+	st.Excludes = sr.Excludes
+	plan := classify.Build(in)
+	if o.Background {
+		var held Holds
+		plan, held = holdBackground(plan, &st, sr.DeleteGuard.Limit, now)
+		if storageWaiting(&st, now) {
+			plan = skipDocUploads(plan)
+		}
+		if plan.NeedsConfirm != nil { // recovery: the server head went backwards or state was lost
+			rep.Plan = plan
+			rep.Conditions = buildConditions(&st, sc, plan, now)
+			rep.Conditions.SyncPaused = &api.Reason{Reason: "recovery"}
+			return rep, nil
+		}
+		for i, h := range held {
+			if r, ok := released[h.Path]; ok {
+				held[i].Since = r.Since // re-held this pass: the hold keeps its date
+			}
+		}
+		st.BgHolds = append(st.BgHolds, held...)
+	}
 	rep.Plan = plan
 	if plan.NeedsConfirm != nil && plan.NeedsConfirm.Reason != "recovery" {
 		rep.NeedsConfirm = plan.NeedsConfirm
@@ -199,12 +255,28 @@ func passLocked(ctx context.Context, o Options, retried bool) (Report, error) {
 		o.Between()
 	}
 	save := func() error { return state.Save(statePath, st) }
+	var bgDeletes []string // non-kind-change server deletes this background pass may run
+	if o.Background {
+		for _, d := range plan.TextDeletes {
+			if !d.KindChange {
+				if _, ok := st.Files[d.Path]; ok {
+					bgDeletes = append(bgDeletes, d.Path)
+				}
+			}
+		}
+	}
 	res, err := exec.Run(ctx, exec.Env{
 		Client: o.Client, Root: cfg.Folder, SyncID: sr.SyncID, Plan: plan, State: &st, Scan: sc,
-		Bin: trash.Open(cfg.FolderID, o.now()), Deadline: o.Deadline, Label: o.Label, Limits: sr.Limits,
+		Bin: trash.Open(cfg.FolderID, now), Deadline: o.Deadline, Label: o.Label, Limits: sr.Limits,
 		Attr: o.Attr, SaveState: save, Fail: o.Fail, MinInterval: o.MinInterval,
 	})
 	rep.Exec = res
+	if o.Background {
+		recordBackground(&st, bgDeletes, res, now)
+		if err != nil {
+			_ = save()
+		}
+	}
 	if err != nil {
 		if errors.Is(err, exec.ErrPassExpired) && !retried {
 			return rep, err
@@ -223,7 +295,7 @@ func passLocked(ctx context.Context, o Options, retried bool) (Report, error) {
 	if res.Unavailable || res.Busy || res.Retry || res.RateLimited {
 		rep.Unavailable = true
 	}
-	if res.MassDelete != nil {
+	if res.MassDelete != nil && !o.Background {
 		rep.NeedsConfirm = res.MassDelete
 	}
 	if plan.NeedsConfirm != nil && plan.NeedsConfirm.Reason == "recovery" {
@@ -267,8 +339,14 @@ func passLocked(ctx context.Context, o Options, retried bool) (Report, error) {
 			}
 		}
 	}
+	if !o.Background {
+		clearResolvedHolds(&st, sc, sr, plan)
+	}
 	if err := save(); err != nil {
 		return rep, err
+	}
+	if o.Background {
+		rep.Conditions = buildConditions(&st, sc, plan, now)
 	}
 	// Trash upkeep.
 	_, _ = trash.Prune(cfg.FolderID, cfg.KeepDays(), o.now())

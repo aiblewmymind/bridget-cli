@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"time"
 
 	"github.com/aiblewmymind/bridget-cli/internal/fsutil"
 	"github.com/aiblewmymind/bridget-cli/internal/version"
@@ -53,6 +54,23 @@ type Entry struct {
 	Conflict   *Conflict `json:"conflict,omitempty"`
 }
 
+// Hold directions.
+const (
+	HoldToServer = "to_server" // missing from the folder, still in Bridget: the server delete waits
+	HoldToLocal  = "to_local"  // removed in Bridget by a mass delete, still in the folder: the local delete waits
+)
+
+// Hold is a delete a background pass took out of its plan instead of asking.
+type Hold struct {
+	Path string `json:"path"`
+	Dir  string `json:"dir"`           // HoldToServer | HoldToLocal
+	Doc  bool   `json:"doc,omitempty"` // a document (to_server: reported as documents_held)
+	// Budget: a text delete held only because the 24 h budget ran out; released once the
+	// window has room again (guard and document holds are not).
+	Budget bool      `json:"budget,omitempty"`
+	Since  time.Time `json:"since"`
+}
+
 type State struct {
 	Schema         int              `json:"schema"`
 	FolderID       string           `json:"folder_id"`
@@ -62,6 +80,22 @@ type State struct {
 	ProjectsSent   string           `json:"projects_sent,omitempty"`
 	Held           []string         `json:"held,omitempty"`
 	Files          map[string]Entry `json:"files"`
+
+	// Background app. Only background passes write these, except that a
+	// foreground --allow-deletes pass drops the holds it resolves.
+	BgHolds []Hold `json:"bg_holds,omitempty"`
+	// BgExpired: to_local holds that expired; their local deletes are applied without being
+	// held again or counted toward local_mass_delete. An entry goes once applied or moot.
+	BgExpired []string `json:"bg_expired,omitempty"`
+	// StorageFullAt: when a document upload was last refused for the workspace cap; document
+	// uploads wait 24 h from here.
+	StorageFullAt time.Time `json:"storage_full_at,omitzero"`
+	// BgDeletes: the server deletes background passes made in the last 24 h (the rolling budget).
+	BgDeletes []time.Time `json:"bg_deletes,omitempty"`
+	// DocumentsChangedAt: the /v1/changes documents stamp as of the last sync.
+	DocumentsChangedAt string `json:"documents_changed_at,omitempty"`
+	// Excludes: the server's excludes from the last /state, for the background app's local scan.
+	Excludes []string `json:"excludes,omitempty"`
 }
 
 // New is the state of a never-synced folder: a recovery pass.
